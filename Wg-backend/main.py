@@ -503,10 +503,10 @@ async def run_test_batch(part: str, request: Optional[BatchInspectRequest] = Non
                 measure_res = cached_res["measure_res"]
                 inspect_res = cached_res["inspect_res"]
             else:
-                top, side = await loop.run_in_executor(None, mgr.grab_pair)
+                top, side, right = await loop.run_in_executor(None, mgr.grab_triplet)
                 measure_res, inspect_res = await asyncio.gather(
-                    loop.run_in_executor(None, run_measurement, key, top, side),
-                    loop.run_in_executor(None, run_inspection,  key, top, side),
+                    loop.run_in_executor(None, run_measurement, key, top, side, right),
+                    loop.run_in_executor(None, run_inspection,  key, top, side, right),
                 )
             right_inspect_res = None
 

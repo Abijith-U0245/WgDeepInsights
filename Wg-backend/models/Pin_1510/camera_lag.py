@@ -7,12 +7,71 @@ import numpy as np
 import cv2
 from ultralytics import YOLO
 
-# Ensure Hikrobot MVS Python SDK (MvImport) is on sys.path
+# --- PORTABLE MVS / MvImport SDK LOADING ---
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PARENT_DIR = os.path.dirname(BASE_DIR)
 MVS_PYTHON_PATH = r"C:\Program Files (x86)\MVS\Development\Samples\Python\MvImport"
-if os.path.exists(MVS_PYTHON_PATH) and MVS_PYTHON_PATH not in sys.path:
-    sys.path.append(MVS_PYTHON_PATH)
 
-from MvCameraControl_class import *
+for p in (BASE_DIR, PARENT_DIR, MVS_PYTHON_PATH):
+    if os.path.exists(p) and p not in sys.path:
+        sys.path.append(p)
+
+try:
+    from MvCameraControl_class import *
+except ImportError:
+    try:
+        from MvImport.MvCameraControl_class import *
+    except ImportError:
+        print("Error: Could not import Hikrobot MvImport SDK. Check MVS install or local MvImport folder.")
+        sys.exit(1)
+
+
+def find_file_in_dirs(filename, search_dirs):
+    """Searches candidate directories in order and returns the first existing path."""
+    for d in search_dirs:
+        candidate = os.path.join(d, filename)
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def load_camera_calibration(prefix, search_dirs, calib_width, calib_height, label):
+    """
+    Loads camera_matrix, dist_coeffs, and homography_matrix with an optional filename prefix
+    (e.g., '' for Left camera, 'right_' for Right camera).
+    """
+    mtx_name = f"{prefix}camera_matrix.npy"
+    dist_name = f"{prefix}dist_coeffs.npy"
+    homo_name = f"{prefix}homography_matrix.npy"
+
+    mtx_path = find_file_in_dirs(mtx_name, search_dirs)
+    dist_path = find_file_in_dirs(dist_name, search_dirs)
+    homo_path = find_file_in_dirs(homo_name, search_dirs)
+
+    if mtx_path and dist_path and homo_path:
+        mtx = np.load(mtx_path)
+        dist = np.load(dist_path)
+        homography = np.load(homo_path)
+        print(f"[CALIBRATION - {label}] Loaded:")
+        print(f"  - {mtx_path}")
+        print(f"  - {dist_path}")
+        print(f"  - {homo_path}")
+        return {
+            "mtx": mtx,
+            "dist": dist,
+            "homography": homography,
+            "calib_width": int(calib_width),
+            "calib_height": int(calib_height),
+        }
+
+    print(f"[WARN - {label}] Missing one or more .npy files ({mtx_name}, {dist_name}, {homo_name}) — mm scaling disabled for {label}.")
+    return {
+        "mtx": None,
+        "dist": None,
+        "homography": None,
+        "calib_width": int(calib_width),
+        "calib_height": int(calib_height),
+    }
 
 
 def decode_c_str(byte_array):
@@ -72,13 +131,16 @@ def draw_text_with_bg_opacity(img, text, org=(10, 22), font_scale=0.52,
 
 class DualModelInspectionEngine:
     """
-    - `use_both_models=False` (Camera_1): runs ONLY `best.pt` visual detection.
-    - `use_both_models=True` (Camera_2, Camera_3): runs BOTH `best.pt` (visual boxes)
-      and `dimension_best.pt` (dimensional segmentation + undistortion + homography mm).
+    Separate processing pipelines per camera mode:
+      - `mode="visual_only"` (Camera_1 / TOP):   runs ONLY `best.pt` visual defect detection.
+      - `mode="left_both"`   (Camera_2 / LEFT):  runs `best.pt` + `dimension_best.pt` using Left
+                                                 calibration (1291x1080, camera_matrix.npy).
+      - `mode="right_both"`  (Camera_3 / RIGHT): runs `best.pt` + `dimension_best.pt` using Right
+                                                 calibration (1431x1080, right_*.npy, direct mtx
+                                                 undistortion, MORPH_OPEN cleanup, scale_correction).
     """
     def __init__(self, visual_weights_path, dim_weights_path,
-                 mtx=None, dist=None, homography=None,
-                 calib_width=1291, calib_height=1080,
+                 left_calib=None, right_calib=None,
                  conf_thresh=0.50, iou_thresh=0.45, imgsz=1280, device=None):
         if not os.path.exists(visual_weights_path):
             raise FileNotFoundError(f"Visual YOLO weights not found: {visual_weights_path}")
@@ -91,31 +153,44 @@ class DualModelInspectionEngine:
         self.dim_model = YOLO(dim_weights_path)
         self.dim_names = self.dim_model.names
 
-        self.mtx = mtx
-        self.dist = dist
-        self.homography = homography
-        self.calib_width = int(calib_width)
-        self.calib_height = int(calib_height)
         self.conf_thresh = float(conf_thresh)
         self.iou_thresh = float(iou_thresh)
         self.imgsz = int(imgsz)
         self.device = device
 
-        self._newcameramtx = None
-        if self.mtx is not None and self.dist is not None:
-            self._newcameramtx, _ = cv2.getOptimalNewCameraMatrix(
-                self.mtx,
-                self.dist,
-                (self.calib_width, self.calib_height),
+        # --- LEFT CAMERA CALIBRATION STATE (Camera_2: 1291x1080) ---
+        left_calib = left_calib or {}
+        self.left_mtx = left_calib.get("mtx")
+        self.left_dist = left_calib.get("dist")
+        self.left_homography = left_calib.get("homography")
+        self.left_calib_w = int(left_calib.get("calib_width", 1291))
+        self.left_calib_h = int(left_calib.get("calib_height", 1080))
+        self._left_newcameramtx = None
+        if self.left_mtx is not None and self.left_dist is not None:
+            self._left_newcameramtx, _ = cv2.getOptimalNewCameraMatrix(
+                self.left_mtx,
+                self.left_dist,
+                (self.left_calib_w, self.left_calib_h),
                 1,
-                (self.calib_width, self.calib_height),
+                (self.left_calib_w, self.left_calib_h),
             )
 
-    def convert_pixels_to_mm(self, pixels):
-        if self.homography is None:
+        # --- RIGHT CAMERA CALIBRATION STATE (Camera_3: 1431x1080) ---
+        right_calib = right_calib or {}
+        self.right_mtx = right_calib.get("mtx")
+        self.right_dist = right_calib.get("dist")
+        self.right_homography = right_calib.get("homography")
+        self.right_calib_w = int(right_calib.get("calib_width", 1431))
+        self.right_calib_h = int(right_calib.get("calib_height", 1080))
+        # Kernel for trimming thin bottom floor glare leaks on the Right camera Pin_Body mask
+        self.right_open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
+    @staticmethod
+    def convert_pixels_to_mm(pixels, homography):
+        if homography is None:
             return None
         pt = np.array([[[float(pixels[0]), float(pixels[1])]]], dtype=np.float32)
-        mm_pt = cv2.perspectiveTransform(pt, self.homography)[0][0]
+        mm_pt = cv2.perspectiveTransform(pt, homography)[0][0]
         return mm_pt
 
     def _predict_model(self, model, image_bgr, use_retina_masks=False):
@@ -130,11 +205,12 @@ class DualModelInspectionEngine:
             infer_kwargs["device"] = self.device
         return model.predict(image_bgr, **infer_kwargs)
 
-    def _draw_visual_boxes(self, view, image_bgr, bg_opacity=0.80):
+    def _draw_visual_boxes(self, view, clean_image_bgr, bg_opacity=0.80):
         """
-        Runs visual defect detection using `best.pt` and draws boxes onto `view`.
+        Runs visual defect detection using `best.pt` on `clean_image_bgr`
+        and draws the boxes onto `view`.
         """
-        results = self._predict_model(self.visual_model, image_bgr, use_retina_masks=False)
+        results = self._predict_model(self.visual_model, clean_image_bgr, use_retina_masks=False)
         vis_items = []
 
         if results and len(results) > 0:
@@ -145,7 +221,7 @@ class DualModelInspectionEngine:
                 confs = res.boxes.conf.cpu().numpy()
                 cls_ids = res.boxes.cls.cpu().numpy().astype(int)
 
-                src_h, src_w = image_bgr.shape[:2]
+                src_h, src_w = clean_image_bgr.shape[:2]
                 dst_h, dst_w = view.shape[:2]
                 sx = dst_w / float(src_w)
                 sy = dst_h / float(src_h)
@@ -173,10 +249,10 @@ class DualModelInspectionEngine:
 
         return vis_items
 
+    # =========================================================================
+    # BLOCK 1: CAMERA_1 (TOP) — VISUAL DEFECT DETECTION ONLY
+    # =========================================================================
     def _infer_visual_only(self, frame_bgr, bg_opacity=0.80):
-        """
-        Runs ONLY `best.pt` visual detection (Camera_1).
-        """
         view = frame_bgr.copy()
         vis_items = self._draw_visual_boxes(view, frame_bgr, bg_opacity=bg_opacity)
         summary = {
@@ -188,39 +264,41 @@ class DualModelInspectionEngine:
         }
         return view, vis_items, summary
 
-    def _infer_both_models_mm(self, frame_bgr, offsets=None, bg_opacity=0.80):
-        """
-        Runs BOTH `best.pt` (visual boxes) AND `dimension_best.pt` (dimensional
-        segmentation + undistortion + homography mm measurements) on Camera_2 and Camera_3.
-        """
+    # =========================================================================
+    # BLOCK 2: CAMERA_2 (LEFT) — DUAL MODEL + LEFT CALIBRATION (1291x1080)
+    # =========================================================================
+    def _infer_left_camera(self, frame_bgr, scale_correction=1.0, offsets=None, bg_opacity=0.80):
         offsets = offsets or {}
         length_offset = float(offsets.get("length_mm", 0.0))
         width_offset = float(offsets.get("width_mm", 0.0))
         dist_offset = float(offsets.get("dist_mm", 0.0))
+        scale = float(scale_correction)
 
-        resized = cv2.resize(frame_bgr, (self.calib_width, self.calib_height))
-        if self._newcameramtx is not None and self.dist is not None:
-            view = cv2.undistort(resized, self.mtx, self.dist, None, self._newcameramtx)
+        resized = cv2.resize(frame_bgr, (self.left_calib_w, self.left_calib_h))
+        if self._left_newcameramtx is not None and self.left_dist is not None:
+            clean_undistorted = cv2.undistort(
+                resized, self.left_mtx, self.left_dist, None, self._left_newcameramtx
+            )
         else:
-            view = resized
+            clean_undistorted = resized
 
-        # 1) Run visual model (`best.pt`) on the calibrated view
-        vis_items = self._draw_visual_boxes(view, view, bg_opacity=bg_opacity)
+        # Run BOTH AI models on the clean undistorted image BEFORE drawing overlays
+        dim_results = self._predict_model(self.dim_model, clean_undistorted, use_retina_masks=True)
+        view = clean_undistorted.copy()
+        vis_items = self._draw_visual_boxes(view, clean_undistorted, bg_opacity=bg_opacity)
 
-        # 2) Run dimensional model (`dimension_best.pt`) with masks + mm measurement
-        results = self._predict_model(self.dim_model, view, use_retina_masks=True)
-
-        center_x, center_y = self.calib_width // 2, self.calib_height // 2
-        cv2.line(view, (center_x, 0), (center_x, self.calib_height), (0, 0, 255), 1)
-        cv2.line(view, (0, center_y), (self.calib_width, center_y), (0, 0, 255), 1)
+        # Draw center crosshair AFTER AI inference
+        center_x, center_y = self.left_calib_w // 2, self.left_calib_h // 2
+        cv2.line(view, (center_x, 0), (center_x, self.left_calib_h), (0, 0, 255), 1)
+        cv2.line(view, (0, center_y), (self.left_calib_w, center_y), (0, 0, 255), 1)
 
         dim_items = []
         sum_hole_dia_mm = 0.0
         hole_dist_mm = None
 
-        if results and len(results) > 0 and results[0].masks is not None:
-            masks_xy = results[0].masks.xy
-            classes = results[0].boxes.cls
+        if dim_results and len(dim_results) > 0 and dim_results[0].masks is not None:
+            masks_xy = dim_results[0].masks.xy
+            classes = dim_results[0].boxes.cls
 
             hole_centers_pixels = []
             hole_centers_mm = []
@@ -237,26 +315,21 @@ class DualModelInspectionEngine:
                     else self.dim_names[cls_idx]
                 )
                 contour = np.array(masks_xy[i], dtype=np.float32).reshape((-1, 1, 2))
-
                 cv2.polylines(view, [np.int32(contour)], True, (255, 0, 0), 2)
 
                 if "body" in class_name.lower():
                     x, y, w, h = cv2.boundingRect(np.int32(contour))
                     cv2.rectangle(view, (x, y), (x + w, y + h), (0, 255, 0), 2)
 
-                    if self.homography is not None:
-                        tl_mm = self.convert_pixels_to_mm([x, y])
-                        tr_mm = self.convert_pixels_to_mm([x + w, y])
-                        bl_mm = self.convert_pixels_to_mm([x, y + h])
+                    if self.left_homography is not None:
+                        tl_mm = self.convert_pixels_to_mm([x, y], self.left_homography)
+                        tr_mm = self.convert_pixels_to_mm([x + w, y], self.left_homography)
+                        bl_mm = self.convert_pixels_to_mm([x, y + h], self.left_homography)
 
-                        length_mm = math.hypot(bl_mm[0] - tl_mm[0], bl_mm[1] - tl_mm[1]) + length_offset
-                        width_mm = math.hypot(tr_mm[0] - tl_mm[0], tr_mm[1] - tl_mm[1]) + width_offset
+                        length_mm = (math.hypot(bl_mm[0] - tl_mm[0], bl_mm[1] - tl_mm[1]) * scale) + length_offset
+                        width_mm = (math.hypot(tr_mm[0] - tl_mm[0], tr_mm[1] - tl_mm[1]) * scale) + width_offset
 
-                        dim_items.append({
-                            "type": "body",
-                            "length_mm": length_mm,
-                            "width_mm": width_mm,
-                        })
+                        dim_items.append({"type": "body", "length_mm": length_mm, "width_mm": width_mm})
                         label = f"Body L:{length_mm:.2f} W:{width_mm:.2f}"
                     else:
                         dim_items.append({"type": "body", "w_px": w, "h_px": h})
@@ -282,23 +355,19 @@ class DualModelInspectionEngine:
                     cv2.drawContours(view, [np.int32(box_pixels)], 0, (0, 255, 0), 2)
                     cv2.circle(view, (center_pix_x, center_pix_y), 3, (0, 255, 255), -1)
 
-                    if self.homography is not None:
+                    if self.left_homography is not None:
                         points_to_transform = np.array([box_pixels], dtype=np.float32)
-                        box_mm = cv2.perspectiveTransform(points_to_transform, self.homography)[0]
+                        box_mm = cv2.perspectiveTransform(points_to_transform, self.left_homography)[0]
 
                         dist1 = math.hypot(box_mm[1][0] - box_mm[0][0], box_mm[1][1] - box_mm[0][1])
                         dist2 = math.hypot(box_mm[2][0] - box_mm[1][0], box_mm[2][1] - box_mm[1][1])
-                        hole_dia = (dist1 + dist2) / 2.0
+                        hole_dia = ((dist1 + dist2) / 2.0) * scale
                         sum_hole_dia_mm += hole_dia
 
-                        center_mm = self.convert_pixels_to_mm([center_pix_x, center_pix_y])
+                        center_mm = self.convert_pixels_to_mm([center_pix_x, center_pix_y], self.left_homography)
                         hole_centers_mm.append(center_mm)
 
-                        dim_items.append({
-                            "type": "hole",
-                            "hole_index": hole_count,
-                            "dia_mm": hole_dia,
-                        })
+                        dim_items.append({"type": "hole", "hole_index": hole_count, "dia_mm": hole_dia})
                         label = f"Hole {hole_count} Dia:{hole_dia:.2f}"
                     else:
                         px_dia = (rect[1][0] + rect[1][1]) / 2.0
@@ -324,16 +393,9 @@ class DualModelInspectionEngine:
                     top_hole_mm, bot_hole_mm = hole_centers_mm[1], hole_centers_mm[0]
 
                 hole_dist_mm = (
-                    math.hypot(
-                        bot_hole_mm[0] - top_hole_mm[0],
-                        bot_hole_mm[1] - top_hole_mm[1],
-                    )
-                    + dist_offset
-                )
-                dim_items.append({
-                    "type": "hole_distance",
-                    "distance_mm": hole_dist_mm,
-                })
+                    math.hypot(bot_hole_mm[0] - top_hole_mm[0], bot_hole_mm[1] - top_hole_mm[1]) * scale
+                ) + dist_offset
+                dim_items.append({"type": "hole_distance", "distance_mm": hole_dist_mm})
 
                 cv2.line(view, top_hole_pix, bot_hole_pix, (0, 255, 255), 2)
                 mid_x = (top_hole_pix[0] + bot_hole_pix[0]) // 2
@@ -348,11 +410,11 @@ class DualModelInspectionEngine:
                     bg_opacity=bg_opacity,
                 )
 
-            if hole_count > 0 and self.homography is not None:
+            if hole_count > 0 and self.left_homography is not None:
                 draw_text_with_bg_opacity(
                     view,
                     f"Sum Hole Dia: {sum_hole_dia_mm:.2f} mm",
-                    org=(20, self.calib_height - 24),
+                    org=(20, self.left_calib_h - 24),
                     font_scale=0.65,
                     text_color=(0, 255, 140),
                     bg_color=(15, 15, 15),
@@ -369,14 +431,226 @@ class DualModelInspectionEngine:
         }
         return view, all_items, summary
 
-    def process_frame(self, frame_bgr, use_both_models=False, offsets=None, bg_opacity=0.80):
+    # =========================================================================
+    # BLOCK 3: CAMERA_3 (RIGHT) — DUAL MODEL + Testmeasure2 LOGIC (1431x1080)
+    # =========================================================================
+    def _infer_right_camera(self, frame_bgr, scale_correction=0.9275, offsets=None, bg_opacity=0.80):
+        offsets = offsets or {}
+        length_offset = float(offsets.get("length_mm", 0.0))
+        width_offset = float(offsets.get("width_mm", 0.0))
+        dist_offset = float(offsets.get("dist_mm", 0.0))
+        scale = float(scale_correction)
+
+        # Downscale cleanly using INTER_AREA (best quality for 4024x3036 -> 1431x1080)
+        resized = cv2.resize(
+            frame_bgr,
+            (self.right_calib_w, self.right_calib_h),
+            interpolation=cv2.INTER_AREA,
+        )
+
+        # Undistort using right_mtx directly (zero zoom-out shrinkage & no black borders)
+        if self.right_mtx is not None and self.right_dist is not None:
+            clean_undistorted = cv2.undistort(
+                resized, self.right_mtx, self.right_dist, None, self.right_mtx
+            )
+        else:
+            clean_undistorted = resized
+
+        # Run BOTH AI models on the clean undistorted frame BEFORE drawing overlays
+        dim_results = self._predict_model(self.dim_model, clean_undistorted, use_retina_masks=True)
+        view = clean_undistorted.copy()
+        vis_items = self._draw_visual_boxes(view, clean_undistorted, bg_opacity=bg_opacity)
+
+        # Draw center crosshair AFTER AI inference
+        center_x, center_y = self.right_calib_w // 2, self.right_calib_h // 2
+        cv2.line(view, (center_x, 0), (center_x, self.right_calib_h), (0, 0, 255), 1)
+        cv2.line(view, (0, center_y), (self.right_calib_w, center_y), (0, 0, 255), 1)
+
+        dim_items = []
+        sum_hole_dia_mm = 0.0
+        hole_dist_mm = None
+
+        if dim_results and len(dim_results) > 0 and dim_results[0].masks is not None:
+            masks_xy = dim_results[0].masks.xy
+            masks_data = dim_results[0].masks.data
+            classes = dim_results[0].boxes.cls
+
+            hole_centers_pixels = []
+            hole_centers_mm = []
+            hole_count = 0
+
+            for i in range(len(masks_xy)):
+                if len(masks_xy[i]) < 3:
+                    continue
+
+                cls_idx = int(classes[i])
+                class_name = (
+                    self.dim_names.get(cls_idx, str(cls_idx))
+                    if isinstance(self.dim_names, dict)
+                    else self.dim_names[cls_idx]
+                )
+
+                if "body" in class_name.lower():
+                    # Clean the binary mask with MORPH_OPEN to trim bottom floor glare leaks
+                    if masks_data is not None and i < len(masks_data):
+                        mask_bin = (masks_data[i].cpu().numpy() * 255).astype(np.uint8)
+                        if mask_bin.shape[:2] != (self.right_calib_h, self.right_calib_w):
+                            mask_bin = cv2.resize(
+                                mask_bin,
+                                (self.right_calib_w, self.right_calib_h),
+                                interpolation=cv2.INTER_NEAREST,
+                            )
+                        clean_mask = cv2.morphologyEx(mask_bin, cv2.MORPH_OPEN, self.right_open_kernel)
+                        contours, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        if not contours:
+                            continue
+                        contour = max(contours, key=cv2.contourArea).astype(np.float32)
+                    else:
+                        contour = np.array(masks_xy[i], dtype=np.float32).reshape((-1, 1, 2))
+
+                    cv2.polylines(view, [np.int32(contour)], True, (255, 0, 0), 2)
+
+                    x, y, w, h = cv2.boundingRect(np.int32(contour))
+                    cv2.rectangle(view, (x, y), (x + w, y + h), (0, 255, 0), 2)
+
+                    if self.right_homography is not None:
+                        tl_mm = self.convert_pixels_to_mm([x, y], self.right_homography)
+                        tr_mm = self.convert_pixels_to_mm([x + w, y], self.right_homography)
+                        bl_mm = self.convert_pixels_to_mm([x, y + h], self.right_homography)
+
+                        length_mm = (math.hypot(bl_mm[0] - tl_mm[0], bl_mm[1] - tl_mm[1]) * scale) + length_offset
+                        width_mm = (math.hypot(tr_mm[0] - tl_mm[0], tr_mm[1] - tl_mm[1]) * scale) + width_offset
+
+                        dim_items.append({"type": "body", "length_mm": length_mm, "width_mm": width_mm})
+                        label = f"Body L:{length_mm:.2f} W:{width_mm:.2f}"
+                    else:
+                        dim_items.append({"type": "body", "w_px": w, "h_px": h})
+                        label = f"Body W:{w}px H:{h}px"
+
+                    draw_text_with_bg_opacity(
+                        view,
+                        label,
+                        org=(x + 20, max(28, y - 10)),
+                        font_scale=0.65,
+                        text_color=(0, 255, 0),
+                        bg_color=(15, 15, 15),
+                        bg_opacity=bg_opacity,
+                    )
+                else:
+                    # Holes: keep raw polygon so tiny holes are not eroded
+                    contour = np.array(masks_xy[i], dtype=np.float32).reshape((-1, 1, 2))
+                    cv2.polylines(view, [np.int32(contour)], True, (255, 0, 0), 2)
+
+                    rect = cv2.minAreaRect(contour)
+                    box_pixels = cv2.boxPoints(rect)
+                    hole_count += 1
+
+                    center_pix_x, center_pix_y = int(rect[0][0]), int(rect[0][1])
+                    hole_centers_pixels.append((center_pix_x, center_pix_y))
+
+                    cv2.drawContours(view, [np.int32(box_pixels)], 0, (0, 255, 0), 2)
+                    cv2.circle(view, (center_pix_x, center_pix_y), 3, (0, 255, 255), -1)
+
+                    if self.right_homography is not None:
+                        points_to_transform = np.array([box_pixels], dtype=np.float32)
+                        box_mm = cv2.perspectiveTransform(points_to_transform, self.right_homography)[0]
+
+                        dist1 = math.hypot(box_mm[1][0] - box_mm[0][0], box_mm[1][1] - box_mm[0][1])
+                        dist2 = math.hypot(box_mm[2][0] - box_mm[1][0], box_mm[2][1] - box_mm[1][1])
+                        hole_dia = ((dist1 + dist2) / 2.0) * scale
+                        sum_hole_dia_mm += hole_dia
+
+                        center_mm = self.convert_pixels_to_mm([center_pix_x, center_pix_y], self.right_homography)
+                        hole_centers_mm.append(center_mm)
+
+                        dim_items.append({"type": "hole", "hole_index": hole_count, "dia_mm": hole_dia})
+                        label = f"Hole {hole_count} Dia:{hole_dia:.2f}"
+                    else:
+                        px_dia = (rect[1][0] + rect[1][1]) / 2.0
+                        dim_items.append({"type": "hole", "hole_index": hole_count, "dia_px": px_dia})
+                        label = f"Hole {hole_count} Dia:{px_dia:.1f}px"
+
+                    draw_text_with_bg_opacity(
+                        view,
+                        label,
+                        org=(int(box_pixels[0][0]) + 25, max(28, int(box_pixels[0][1]) + 5)),
+                        font_scale=0.65,
+                        text_color=(0, 255, 0),
+                        bg_color=(15, 15, 15),
+                        bg_opacity=bg_opacity,
+                    )
+
+            # HOLE TO HOLE DISTANCE CALCULATION
+            if len(hole_centers_mm) == 2:
+                if hole_centers_pixels[0][1] < hole_centers_pixels[1][1]:
+                    top_hole_pix, bot_hole_pix = hole_centers_pixels[0], hole_centers_pixels[1]
+                    top_hole_mm, bot_hole_mm = hole_centers_mm[0], hole_centers_mm[1]
+                else:
+                    top_hole_pix, bot_hole_pix = hole_centers_pixels[1], hole_centers_pixels[0]
+                    top_hole_mm, bot_hole_mm = hole_centers_mm[1], hole_centers_mm[0]
+
+                hole_dist_mm = (
+                    math.hypot(bot_hole_mm[0] - top_hole_mm[0], bot_hole_mm[1] - top_hole_mm[1]) * scale
+                ) + dist_offset
+                dim_items.append({"type": "hole_distance", "distance_mm": hole_dist_mm})
+
+                cv2.line(view, top_hole_pix, bot_hole_pix, (0, 255, 255), 2)
+                mid_x = (top_hole_pix[0] + bot_hole_pix[0]) // 2
+                mid_y = (top_hole_pix[1] + bot_hole_pix[1]) // 2
+                draw_text_with_bg_opacity(
+                    view,
+                    f"Dist: {hole_dist_mm:.2f} mm",
+                    org=(mid_x + 15, max(28, mid_y)),
+                    font_scale=0.65,
+                    text_color=(0, 255, 255),
+                    bg_color=(15, 15, 15),
+                    bg_opacity=bg_opacity,
+                )
+
+            if hole_count > 0 and self.right_homography is not None:
+                draw_text_with_bg_opacity(
+                    view,
+                    f"Sum Hole Dia: {sum_hole_dia_mm:.2f} mm",
+                    org=(20, self.right_calib_h - 24),
+                    font_scale=0.65,
+                    text_color=(0, 255, 140),
+                    bg_color=(15, 15, 15),
+                    bg_opacity=bg_opacity,
+                )
+
+        all_items = vis_items + dim_items
+        summary = {
+            "count": len(all_items),
+            "visual_count": len(vis_items),
+            "dim_count": len(dim_items),
+            "sum_hole_dia_mm": sum_hole_dia_mm,
+            "hole_dist_mm": hole_dist_mm,
+        }
+        return view, all_items, summary
+
+    # =========================================================================
+    # DISPATCHER: ROUTES EACH CAMERA SLOT TO ITS DEDICATED BLOCK
+    # =========================================================================
+    def process_frame(self, frame_bgr, mode="visual_only", scale_correction=1.0,
+                      offsets=None, bg_opacity=0.80):
         t0 = time.perf_counter()
-        if use_both_models:
-            view, items, summary = self._infer_both_models_mm(
-                frame_bgr, offsets=offsets, bg_opacity=bg_opacity
+        if mode == "left_both":
+            view, items, summary = self._infer_left_camera(
+                frame_bgr,
+                scale_correction=scale_correction,
+                offsets=offsets,
+                bg_opacity=bg_opacity,
+            )
+        elif mode == "right_both":
+            view, items, summary = self._infer_right_camera(
+                frame_bgr,
+                scale_correction=scale_correction,
+                offsets=offsets,
+                bg_opacity=bg_opacity,
             )
         else:
             view, items, summary = self._infer_visual_only(frame_bgr, bg_opacity=bg_opacity)
+
         infer_ms = (time.perf_counter() - t0) * 1000.0
         return view, items, summary, infer_ms
 
@@ -510,8 +784,10 @@ class AutoAllocatedHikrobotGrabber:
                 raise RuntimeError(f"[{slot_name}] StartGrabbing failed: 0x{ret:x}")
 
             rotations = int(profile.get("rotations", 2))
-            both_models = bool(profile.get("both_models", False))
+            mode = profile.get("mode", "visual_only")
+            scale_correction = float(profile.get("scale_correction", 1.0))
             offsets = dict(profile.get("offsets", {}))
+
             entry = {
                 "name": slot_name,
                 "serial": dev["serial"],
@@ -521,14 +797,15 @@ class AutoAllocatedHikrobotGrabber:
                 "exposure": profile["exposure"],
                 "gain": profile["gain"],
                 "rotations": rotations,
-                "both_models": both_models,
+                "mode": mode,
+                "scale_correction": scale_correction,
                 "offsets": offsets,
             }
             self.allocated.append(entry)
-            model_tag = "BOTH(best.pt + dimension_best.pt)" if both_models else "VIS_ONLY(best.pt)"
             print(
                 f"[ALLOCATED] {slot_name} -> SN: {dev['serial']} "
-                f"({dev['model']} @ {dev['ip']}) | Rot:{rotations}x | {model_tag} | Offsets:{offsets}"
+                f"({dev['model']} @ {dev['ip']}) | Rot:{rotations}x | "
+                f"Mode:{mode} | Scale:{scale_correction} | Offsets:{offsets}"
             )
 
     def _drain_stale_buffer(self, cam):
@@ -604,6 +881,7 @@ class AutoAllocatedHikrobotGrabber:
 
         for entry in self.allocated:
             name = entry["name"]
+            mode = entry.get("mode", "visual_only")
             t0 = time.perf_counter()
             frame = self.capture_single_frame(entry)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -623,16 +901,16 @@ class AutoAllocatedHikrobotGrabber:
                 if engine is not None:
                     annotated_frame, items, summary, infer_ms = engine.process_frame(
                         frame,
-                        use_both_models=entry.get("both_models", False),
+                        mode=mode,
+                        scale_correction=entry.get("scale_correction", 1.0),
                         offsets=entry.get("offsets", {}),
                         bg_opacity=bg_opacity,
                     )
 
                 total_items_across_cams += summary["count"]
-                model_tag = "BOTH(best+dim)" if entry.get("both_models", False) else "VIS_ONLY(best.pt)"
                 h, w, _ = annotated_frame.shape
                 print(
-                    f"[2FPS {model_tag}] {name} [SN:{entry['serial']}]: "
+                    f"[2FPS {mode.upper()}] {name} [SN:{entry['serial']}]: "
                     f"{w}x{h} | cap={elapsed_ms:.1f}ms | proc={infer_ms:.1f}ms | "
                     f"vis={summary['visual_count']} dim={summary['dim_count']}"
                 )
@@ -688,7 +966,14 @@ class AutoAllocatedHikrobotGrabber:
             oy = (tile_h - fit_h) // 2
             tile[oy:oy + fit_h, ox:ox + fit_w] = resized
 
-            model_label = "BOTH(best+dim)" if meta.get("both_models", False) else "VIS(best.pt)"
+            mode = meta.get("mode", "visual_only")
+            if mode == "left_both":
+                model_label = "LEFT(best+dim)"
+            elif mode == "right_both":
+                model_label = "RIGHT(best+dim)"
+            else:
+                model_label = "TOP(best.pt)"
+
             label = (
                 f"{slot_name} | {model_label} | SN:{meta['serial']} | "
                 f"Cnt:{item_count} | {res_item.get('infer_ms', 0.0):.1f}ms"
@@ -730,31 +1015,52 @@ class AutoAllocatedHikrobotGrabber:
 
 
 if __name__ == "__main__":
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     VISUAL_WEIGHTS = os.path.join(BASE_DIR, "best.pt")
     DIM_WEIGHTS = os.path.join(BASE_DIR, "dimension_best.pt")
 
-    CALIB_WIDTH = 1291
-    CALIB_HEIGHT = 1080
+    # Search order for calibration .npy files (supports keeping them beside camera_lag.py
+    # OR inside their left/right measurement subfolders)
+    LEFT_SEARCH_DIRS = [
+        BASE_DIR,
+        os.path.join(BASE_DIR, "left camera measurement"),
+        PARENT_DIR,
+    ]
+    RIGHT_SEARCH_DIRS = [
+        BASE_DIR,
+        os.path.join(BASE_DIR, "right camera measurement"),
+        PARENT_DIR,
+    ]
 
-    mtx = dist = homography = None
-    try:
-        mtx = np.load(os.path.join(BASE_DIR, "camera_matrix.npy"))
-        dist = np.load(os.path.join(BASE_DIR, "dist_coeffs.npy"))
-        homography = np.load(os.path.join(BASE_DIR, "homography_matrix.npy"))
-        print("[CALIBRATION] Loaded camera_matrix.npy, dist_coeffs.npy, homography_matrix.npy")
-    except FileNotFoundError:
-        print("[WARN] Calibration .npy files not found — mm homography scaling disabled.")
+    # --- LOAD SEPARATE LEFT & RIGHT CALIBRATION MATRICES ---
+    # Left uses:  camera_matrix.npy, dist_coeffs.npy, homography_matrix.npy (1291x1080)
+    left_calib = load_camera_calibration(
+        prefix="",
+        search_dirs=LEFT_SEARCH_DIRS,
+        calib_width=1291,
+        calib_height=1080,
+        label="LEFT",
+    )
 
-    # Camera_1: ONLY best.pt (visual)
-    # Camera_2 & Camera_3: BOTH best.pt (visual) AND dimension_best.pt (dimensional + mm measurement)
+    # Right uses: right_camera_matrix.npy, right_dist_coeffs.npy, right_homography_matrix.npy (1431x1080)
+    right_calib = load_camera_calibration(
+        prefix="right_",
+        search_dirs=RIGHT_SEARCH_DIRS,
+        calib_width=1431,
+        calib_height=1080,
+        label="RIGHT",
+    )
+
+    # Camera_1 (TOP):   ONLY best.pt (visual)
+    # Camera_2 (LEFT):  BOTH best.pt + dimension_best.pt using Left calibration (1291x1080)
+    # Camera_3 (RIGHT): BOTH best.pt + dimension_best.pt using Right calibration (1431x1080) + Testmeasure2 logic
     SLOT_PROFILES = [
         {
             "name": "Camera_1",
             "exposure": 5245.0,
             "gain": 3.5,
             "rotations": 2,
-            "both_models": False,
+            "mode": "visual_only",
+            "scale_correction": 1.0,
             "offsets": {},
         },
         {
@@ -762,23 +1068,26 @@ if __name__ == "__main__":
             "exposure": 20000.0,
             "gain": 9.65,
             "rotations": 2,
-            "both_models": True,
+            "mode": "left_both",
+            "scale_correction": 1.0,
             "offsets": {"length_mm": 0.0, "width_mm": 0.0, "dist_mm": 0.0},
         },
         {
             "name": "Camera_3",
-            "exposure": 78000.0,
-            "gain": 9.50,
+            "exposure": 50000.0,
+            "gain": 7.5135,
             "rotations": 2,
-            "both_models": True,
-            "offsets": {"length_mm": -20.0, "width_mm": -1.0, "dist_mm": -20.0},
+            "mode": "right_both",
+            "scale_correction": 0.9275,
+            "offsets": {"length_mm": 0.0, "width_mm": 0.0, "dist_mm": 0.0},
         },
     ]
 
+    # Lock serial numbers so Left and Right cameras always receive their own calibration matrices
     PREFERRED_SERIALS = {
-        # "Camera_1": "DB0763438",
-        # "Camera_2": "DB0763412",
-        # "Camera_3": "DB1473979",
+        "Camera_1": "DB0763438",  # TOP
+        "Camera_2": "DB0763412",  # LEFT
+        "Camera_3": "DB1473979",  # RIGHT
     }
 
     output_dir = os.path.join(BASE_DIR, "video_2fps_dual_model_captures")
@@ -787,11 +1096,8 @@ if __name__ == "__main__":
     engine = DualModelInspectionEngine(
         visual_weights_path=VISUAL_WEIGHTS,
         dim_weights_path=DIM_WEIGHTS,
-        mtx=mtx,
-        dist=dist,
-        homography=homography,
-        calib_width=CALIB_WIDTH,
-        calib_height=CALIB_HEIGHT,
+        left_calib=left_calib,
+        right_calib=right_calib,
         conf_thresh=0.50,
         iou_thresh=0.45,
         imgsz=1280,
@@ -806,7 +1112,7 @@ if __name__ == "__main__":
 
     try:
         grabber.auto_allocate_and_open()
-        print("\n[RUNNING 2 FPS NO-QUEUE | CAM1=VIS_ONLY | CAM2&CAM3=BOTH MODELS] 's' = Save | 'q' or ESC = Quit")
+        print("\n[RUNNING 2 FPS NO-QUEUE | CAM1=TOP_VIS | CAM2=LEFT_BOTH | CAM3=RIGHT_BOTH] 's' = Save | 'q' or ESC = Quit")
 
         latest_results = {}
 

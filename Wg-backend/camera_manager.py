@@ -501,6 +501,12 @@ class CameraManager:
 
         return top, side
 
+    def grab_triplet(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (top_frame, side_frame, right_frame) for 3-camera setups."""
+        top, side = self.grab_pair()
+        right = self.grab_right()
+        return top, side, right
+
     def grab_top(self) -> np.ndarray:
         """Return the latest full-res top-camera frame for measurement/defect detection."""
         if DEMO_MODE:
