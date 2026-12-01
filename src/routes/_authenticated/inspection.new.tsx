@@ -66,6 +66,7 @@ import {
   topCaptureUrl,
   sideCaptureUrl,
   rightCaptureUrl,
+  dualCaptureUrl,
   runFullTest,
   runBatchTest,
   processPair,
@@ -313,6 +314,7 @@ function NewInspectionPage() {
     id: string;
     timestamp: string;
     preview: string;
+    visPreview?: string;
   }
   const [topSnapshots, setTopSnapshots] = useState<SnapshotItem[]>([]);
   const [sideSnapshots, setSideSnapshots] = useState<SnapshotItem[]>([]);
@@ -335,7 +337,14 @@ function NewInspectionPage() {
   // Both sets are evaluated for visual (YOLO) and dimensional measurement inspection.
   const completedPasses = Math.min(topSnapshots.length, sideSnapshots.length, rightSnapshots.length);
 
-  async function captureAllThreeCameras(): Promise<{ top: string; side: string; right: string } | null> {
+  async function captureAllThreeCameras(): Promise<{
+    top: string;
+    side: string;
+    right: string;
+    visTop?: string;
+    visSide?: string;
+    visRight?: string;
+  } | null> {
     const ts = Date.now();
     const pName = activePartName;
 

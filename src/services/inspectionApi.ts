@@ -162,6 +162,11 @@ export function rightCaptureUrl(partName: string): string {
   return `http://${host}:8000/capture/${encodeURIComponent(partName.toLowerCase())}/right`;
 }
 
+export function dualCaptureUrl(partName: string): string {
+  const host = typeof window !== "undefined" ? window.location.hostname : "localhost";
+  return `http://${host}:8000/capture-dual/${encodeURIComponent(partName.toLowerCase())}`;
+}
+
 // ── Trigger calls ──────────────────────────────────────────────────────────
 
 async function pyPost<T>(path: string): Promise<T> {
@@ -203,13 +208,23 @@ export async function runBatchTest(
   count: number,
   topImages: string[] = [],
   sideImages: string[] = [],
-  rightImages: string[] = []
+  rightImages: string[] = [],
+  visTopImages: string[] = [],
+  visSideImages: string[] = [],
+  visRightImages: string[] = []
 ): Promise<RunBatchTestResult> {
   const key = partName.toLowerCase();
   const res = await fetch(`${PY_API}/run-test-batch/${encodeURIComponent(key)}?count=${count}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ top_images: topImages, side_images: sideImages, right_images: rightImages }),
+    body: JSON.stringify({
+      top_images: topImages,
+      side_images: sideImages,
+      right_images: rightImages,
+      vis_top_images: visTopImages,
+      vis_side_images: visSideImages,
+      vis_right_images: visRightImages,
+    }),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");

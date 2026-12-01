@@ -1,0 +1,21 @@
+{
+  "settings_version": "0.0.6",
+  "datasets_dir": "C:\\Users\\abiji\\deepinsight-windows\\datasets",
+  "weights_dir": "weights",
+  "runs_dir": "runs",
+  "uuid": "65183fe1cea5da89996aa34d6671655716d7ec4ddb0cff534d213354d6817823",
+  "sync": true,
+  "api_key": "",
+  "openai_api_key": "",
+  "clearml": true,
+  "comet": true,
+  "dvc": true,
+  "hub": true,
+  "mlflow": true,
+  "neptune": true,
+  "raytune": true,
+  "tensorboard": false,
+  "wandb": false,
+  "vscode_msg": true,
+  "openvino_msg": true
+}

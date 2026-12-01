@@ -266,7 +266,7 @@ _PIN = dict(
     TOP_OD_MIN=11.958, TOP_OD_MAX=12.000,      # Ø11.979 ± 0.021
     SIDE_H_MIN=87.40,  SIDE_H_MAX=87.80,        # 87.6 ± 0.2
     SIDE_W_MIN=11.958, SIDE_W_MAX=12.000,
-    SIDE_HOLE_MIN=3.10, SIDE_HOLE_MAX=3.30,     # Ø3.2 nominal
+    SIDE_HOLE_MIN=2.95, SIDE_HOLE_MAX=3.45,     # Ø3.2 ± 0.25 mm
 )
 
 

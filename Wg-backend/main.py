@@ -40,6 +40,9 @@ class BatchInspectRequest(BaseModel):
     top_images: list[str] = []
     side_images: list[str] = []
     right_images: list[str] = []
+    vis_top_images: list[str] = []
+    vis_side_images: list[str] = []
+    vis_right_images: list[str] = []
 
 
 def _b64_to_frame(b64_str: Optional[str]) -> Optional[np.ndarray]:
@@ -386,7 +389,7 @@ async def capture_top_snapshot(part: str):
     mgr = CameraManager.instance()
     await asyncio.get_event_loop().run_in_executor(None, mgr.set_parameters, key)
     top, _ = await asyncio.get_event_loop().run_in_executor(None, mgr.grab_pair)
-    _, buf = cv2.imencode(".jpg", top, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    _, buf = cv2.imencode(".jpg", top, [cv2.IMWRITE_JPEG_QUALITY, 98])
     return Response(content=buf.tobytes(), media_type="image/jpeg")
 
 
@@ -397,7 +400,7 @@ async def capture_side_snapshot(part: str):
     mgr = CameraManager.instance()
     await asyncio.get_event_loop().run_in_executor(None, mgr.set_parameters, key)
     _, side = await asyncio.get_event_loop().run_in_executor(None, mgr.grab_pair)
-    _, buf = cv2.imencode(".jpg", side, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    _, buf = cv2.imencode(".jpg", side, [cv2.IMWRITE_JPEG_QUALITY, 98])
     return Response(content=buf.tobytes(), media_type="image/jpeg")
 
 
@@ -408,8 +411,37 @@ async def capture_right_snapshot(part: str):
     mgr = CameraManager.instance()
     await asyncio.get_event_loop().run_in_executor(None, mgr.set_parameters, key)
     right = await asyncio.get_event_loop().run_in_executor(None, mgr.grab_right)
-    _, buf = cv2.imencode(".jpg", right, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    _, buf = cv2.imencode(".jpg", right, [cv2.IMWRITE_JPEG_QUALITY, 98])
     return Response(content=buf.tobytes(), media_type="image/jpeg")
+
+
+@app.get("/capture-dual/{part}")
+async def capture_dual_snapshots(part: str):
+    """
+    Dual-exposure capture for all 3 cameras:
+      - dim frames (top, side, right) at measurement exposure/gain
+      - vis frames (vis_top, vis_side, vis_right) at visual defect exposure/gain
+    """
+    key = _normalise(part)
+    mgr = CameraManager.instance()
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, mgr.set_parameters, key)
+    dual = await loop.run_in_executor(None, mgr.grab_dual_triplet)
+
+    def _to_data_url(frame: np.ndarray) -> str:
+        _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 98])
+        return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+    dim_top, dim_side, dim_right = dual["dim"]
+    vis_top, vis_side, vis_right = dual["vis"]
+    return JSONResponse(content={
+        "top":       _to_data_url(dim_top),
+        "side":      _to_data_url(dim_side),
+        "right":     _to_data_url(dim_right),
+        "vis_top":   _to_data_url(vis_top),
+        "vis_side":  _to_data_url(vis_side),
+        "vis_right": _to_data_url(vis_right),
+    })
 
 
 # ── Multi-Pair Background Trigger & Batch Inspection ─────────────────────────
@@ -460,9 +492,12 @@ async def run_test_batch(part: str, request: Optional[BatchInspectRequest] = Non
     total_start = time.time()
     await asyncio.get_event_loop().run_in_executor(None, mgr.set_parameters, key)
 
-    top_imgs   = request.top_images   if request and request.top_images   else []
-    side_imgs  = request.side_images  if request and request.side_images  else []
-    right_imgs = request.right_images if request and request.right_images else []
+    top_imgs       = request.top_images       if request and request.top_images       else []
+    side_imgs      = request.side_images      if request and request.side_images      else []
+    right_imgs     = request.right_images     if request and request.right_images     else []
+    vis_top_imgs   = request.vis_top_images   if request and request.vis_top_images   else []
+    vis_side_imgs  = request.vis_side_images  if request and request.vis_side_images  else []
+    vis_right_imgs = request.vis_right_images if request and request.vis_right_images else []
 
     if top_imgs or side_imgs or right_imgs:
         num_pairs = max(len(top_imgs), len(side_imgs), len(right_imgs))
@@ -489,11 +524,13 @@ async def run_test_batch(part: str, request: Optional[BatchInspectRequest] = Non
             side  = _b64_to_frame(side_b64)
             right = _b64_to_frame(right_b64)
 
-            # For Pin 1510: run_measurement handles all 3 cameras (top+left+right)
-            # via DualModelEngine; run_inspection similarly handles all 3 internally.
-            # right frame is passed into both so Pin engine processes it.
+            vis_top   = _b64_to_frame(vis_top_imgs[pair_idx])   if pair_idx < len(vis_top_imgs)   else top
+            vis_side  = _b64_to_frame(vis_side_imgs[pair_idx])  if pair_idx < len(vis_side_imgs)  else side
+            vis_right = _b64_to_frame(vis_right_imgs[pair_idx]) if pair_idx < len(vis_right_imgs) else right
+
+            # Measurement runs on dim frames; visual defect inspection runs on vis frames.
             measure_task = loop.run_in_executor(None, run_measurement, key, top, side, right)
-            inspect_task = loop.run_in_executor(None, run_inspection,  key, top, side, right)
+            inspect_task = loop.run_in_executor(None, run_inspection,  key, vis_top, vis_side, vis_right)
 
             measure_res, inspect_res = await asyncio.gather(measure_task, inspect_task)
             right_inspect_res = None   # Right is already embedded in inspect_res for pin
@@ -502,6 +539,14 @@ async def run_test_batch(part: str, request: Optional[BatchInspectRequest] = Non
             if cached_res:
                 measure_res = cached_res["measure_res"]
                 inspect_res = cached_res["inspect_res"]
+            elif key == "pin":
+                dual = await loop.run_in_executor(None, mgr.grab_dual_triplet)
+                dim_top, dim_side, dim_right = dual["dim"]
+                vis_top, vis_side, vis_right = dual["vis"]
+                measure_res, inspect_res = await asyncio.gather(
+                    loop.run_in_executor(None, run_measurement, key, dim_top, dim_side, dim_right),
+                    loop.run_in_executor(None, run_inspection,  key, vis_top, vis_side, vis_right),
+                )
             else:
                 top, side, right = await loop.run_in_executor(None, mgr.grab_triplet)
                 measure_res, inspect_res = await asyncio.gather(
@@ -510,21 +555,25 @@ async def run_test_batch(part: str, request: Optional[BatchInspectRequest] = Non
                 )
             right_inspect_res = None
 
-        measure_pass = measure_res["status"] == "PASS"
+        # Tag measurements with pair_index.
+        # For Pin 1510: keep TOP Body Width only on Pass #1 (single overall OD check),
+        # and keep Right-camera measurements on both Pass #1 and Pass #2.
+        pair_measures = []
+        for m in measure_res.get("measurements", []):
+            if key == "pin" and pair_num > 1 and m.get("source") == "TOP":
+                continue
+            m_copy = dict(m)
+            m_copy["pair_index"] = pair_num
+            pair_measures.append(m_copy)
+            all_measurements.append(m_copy)
+
+        measure_pass = all(m.get("pass", False) for m in pair_measures) if pair_measures else (measure_res["status"] == "PASS")
         inspect_pass = inspect_res["status"] == "pass"
         # Also factor right-side inspection into overall pass/fail
         right_pass = (right_inspect_res is None) or (right_inspect_res["status"] == "pass")
         pair_pass = measure_pass and inspect_pass and right_pass
         if not pair_pass:
             has_rejection = True
-
-        # Tag measurements with pair_index (Pair 1 only)
-        pair_measures = []
-        for m in measure_res.get("measurements", []):
-            m_copy = dict(m)
-            m_copy["pair_index"] = pair_num
-            pair_measures.append(m_copy)
-            all_measurements.append(m_copy)
 
         # Tag defects with pair_index (left side + right side)
         pair_defects = []

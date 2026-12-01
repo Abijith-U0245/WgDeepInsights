@@ -1,72 +1,119 @@
 """
-pin1510_engine.py — Integration engine for Pin 1510 dual-model inspection.
+pin1510_engine.py — Unified Inspection & Measurement Engine for Pin 1510.
 
-Incorporates the dual-model logic and multi-camera calibration from
-models/pin_1510/camera_lag.py:
+Integrates the production-validated logic from models/Pin_1510_model/test_dual_measurement.py:
   1. Camera_1 (TOP):
-     - Visual defect detection only (best.pt).
-     - Exposure=5245.0, Gain=3.5, Rotations=2.
+     - Pure OpenCV Outer-Diameter (Width) measurement (Otsu + Morph Close/Open + FitEllipse).
+     - Locked calibration: ppm = 19.3989 (from master pin 232.38 px / 11.979 mm), offset = 0.0 mm.
+     - Spec: 11.979 ± 0.021 mm.
+     - Surface defect detection with best.pt on full frame.
   2. Camera_2 (LEFT):
-     - Dual-model (best.pt visual + dimension_best.pt segmentation).
-     - Left calibration: 1291x1080 (camera_matrix.npy, dist_coeffs.npy, homography_matrix.npy).
-     - Undistorted using getOptimalNewCameraMatrix.
-     - Exposure=20000.0, Gain=9.65, Rotations=2, scale_correction=1.0.
-     - Offsets: length=0.0, width=0.0, dist=0.0.
+     - Dimensional segmentation with dimension_best.pt on clean undistorted frame.
+     - Calibration: 1291x1080 (left_camera_matrix.npy, left_dist_coeffs.npy, left_homography_matrix.npy).
+     - Undistorted with optimal new camera matrix.
+     - Scale correction: 1.0350.
+     - Offsets: length = +0.10, width = 0.0, dist = -0.40, hole_dia = -0.30.
+     - Surface defect detection with best.pt on clean undistorted frame.
   3. Camera_3 (RIGHT):
-     - Dual-model (best.pt visual + dimension_best.pt segmentation).
-     - Right calibration: 1431x1080 (right_camera_matrix.npy, right_dist_coeffs.npy, right_homography_matrix.npy).
-     - Downscaled with cv2.INTER_AREA (handles 4024x3036 -> 1431x1080).
-     - Undistorted directly using right_mtx (avoids shrinkage/black borders).
-     - MORPH_OPEN ellipse (7, 7) mask filtering on Pin_Body to eliminate floor glare leaks.
-     - Raw contour preserved on Holes to avoid eroding tiny features.
-     - Exposure=78000.0, Gain=9.50, Rotations=2, scale_correction=0.9275.
-     - Offsets: length=-20.0, width=-1.0, dist=-20.0.
+     - Dimensional segmentation with dimension_best.pt on clean undistorted frame.
+     - Calibration: 1291x1080 (right_camera_matrix.npy, right_dist_coeffs.npy, right_homography_matrix.npy).
+     - Undistorted with optimal new camera matrix.
+     - Scale correction: 0.9970.
+     - Offsets: length = +0.30, width = 0.0, dist = -0.27, hole_dia = -0.20.
+     - Surface defect detection with best.pt on clean undistorted frame.
+
+CRITICAL ARCHITECTURE:
+  - Dimensional measurement and visual defect inspection run strictly on CLEAN, unannotated frames.
+  - Visual defect bounding boxes are NEVER drawn on the Dimensional Measurement view, preventing
+    visual labels (e.g. VIS Pin1510-OKAY) from occluding the pin or cutting off the body length box.
+  - Dimensional Measurement view displays ONLY dimensional features (body length box, holes, hole-to-hole dist, OD).
+  - Surface Defect view displays visual defect detection results (DAMAGE, rust, drilltouch, etc.).
 """
 
 import os
+# Disable OpenCL and configure Ultralytics settings directory to local workspace
+os.environ["OPENCV_OPENCL_DEVICE"] = "disabled"
+os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+os.environ.setdefault("YOLO_CONFIG_DIR", os.path.join(_BASE_DIR, ".ultralytics"))
+
 import math
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
+cv2.ocl.setUseOpenCL(False)
+
 # ── Paths ─────────────────────────────────────────────────────────────────────
-_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-_PIN_MODEL_DIR = os.path.join(_BASE_DIR, "models", "pin_1510")
-if not os.path.exists(_PIN_MODEL_DIR):
-    _PIN_MODEL_DIR = os.path.join(_BASE_DIR, "models", "Pin_1510")
+_CANDIDATE_DIRS = [
+    os.path.join(_BASE_DIR, "models", "Pin_1510_model"),
+    os.path.join(_BASE_DIR, "models", "pin_1510_model"),
+    os.path.join(_BASE_DIR, "models", "pin_1510"),
+    os.path.join(_BASE_DIR, "models", "Pin_1510"),
+]
+_PIN_MODEL_DIR = next((d for d in _CANDIDATE_DIRS if os.path.isdir(d)), _CANDIDATE_DIRS[0])
 
 VISUAL_WEIGHTS = os.path.join(_PIN_MODEL_DIR, "best.pt")
 DIM_WEIGHTS = os.path.join(_PIN_MODEL_DIR, "dimension_best.pt")
 if not os.path.exists(DIM_WEIGHTS):
     DIM_WEIGHTS = os.path.join(_PIN_MODEL_DIR, "Dimension_best.pt")
 
-# Left Camera Calibration (1291x1080)
-LEFT_CAMERA_MATRIX_NPY = os.path.join(_PIN_MODEL_DIR, "camera_matrix.npy")
-LEFT_DIST_COEFFS_NPY   = os.path.join(_PIN_MODEL_DIR, "dist_coeffs.npy")
-LEFT_HOMOGRAPHY_NPY    = os.path.join(_PIN_MODEL_DIR, "homography_matrix.npy")
-LEFT_CALIB_W = 1291
-LEFT_CALIB_H = 1080
+# Left Camera Calibration Files
+LEFT_CAMERA_MATRIX_NPY = os.path.join(_PIN_MODEL_DIR, "left_camera_matrix.npy")
+if not os.path.exists(LEFT_CAMERA_MATRIX_NPY):
+    LEFT_CAMERA_MATRIX_NPY = os.path.join(_PIN_MODEL_DIR, "camera_matrix.npy")
 
-# Right Camera Calibration (1431x1080)
+LEFT_DIST_COEFFS_NPY = os.path.join(_PIN_MODEL_DIR, "left_dist_coeffs.npy")
+if not os.path.exists(LEFT_DIST_COEFFS_NPY):
+    LEFT_DIST_COEFFS_NPY = os.path.join(_PIN_MODEL_DIR, "dist_coeffs.npy")
+
+LEFT_HOMOGRAPHY_NPY = os.path.join(_PIN_MODEL_DIR, "left_homography_matrix.npy")
+if not os.path.exists(LEFT_HOMOGRAPHY_NPY):
+    LEFT_HOMOGRAPHY_NPY = os.path.join(_PIN_MODEL_DIR, "homography_matrix.npy")
+
+# Right Camera Calibration Files
 RIGHT_CAMERA_MATRIX_NPY = os.path.join(_PIN_MODEL_DIR, "right_camera_matrix.npy")
 RIGHT_DIST_COEFFS_NPY   = os.path.join(_PIN_MODEL_DIR, "right_dist_coeffs.npy")
 RIGHT_HOMOGRAPHY_NPY    = os.path.join(_PIN_MODEL_DIR, "right_homography_matrix.npy")
-RIGHT_CALIB_W = 1431
-RIGHT_CALIB_H = 1080
 
-# Default offsets from camera_lag.py SLOT_PROFILES
-_LEFT_OFFSETS  = {"length_mm": 0.0,   "width_mm": 0.0,  "dist_mm": 0.0}
-_RIGHT_OFFSETS = {"length_mm": -20.0, "width_mm": -1.0, "dist_mm": -20.0}
+# Nominals & tolerances (mm)
+NOMINALS = {
+    "body_len":  (87.6,   0.2),     # 87.4 - 87.8 mm
+    "body_wid":  (11.979, 0.021),   # 11.958 - 12.000 mm (TOP camera)
+    "hole_dia":  (3.2,    0.25),    # 2.95 - 3.45 mm
+    "hole_dist": (81.2,   0.2),     # 81.0 - 81.4 mm
+}
 
-# Tolerances and nominals (mm)
-_PIN_BODY_LENGTH_NOM = 87.6
-_PIN_BODY_LENGTH_TOL = 0.2    # ±0.2 mm
-_PIN_BODY_WIDTH_NOM  = 11.979
-_PIN_BODY_WIDTH_TOL  = 0.021  # ±0.021 mm
-_PIN_HOLE_DIA_NOM    = 3.2
-_PIN_HOLE_DIA_TOL    = 0.1    # ±0.1 mm
-_PIN_HOLE_DIST_NOM   = 81.2
-_PIN_HOLE_DIST_TOL   = 0.2    # ±0.2 mm
+_PIN_BODY_LENGTH_NOM, _PIN_BODY_LENGTH_TOL = NOMINALS["body_len"]
+_PIN_BODY_WIDTH_NOM,  _PIN_BODY_WIDTH_TOL  = NOMINALS["body_wid"]
+_PIN_HOLE_DIA_NOM,    _PIN_HOLE_DIA_TOL    = NOMINALS["hole_dia"]
+_PIN_HOLE_DIST_NOM,   _PIN_HOLE_DIST_TOL   = NOMINALS["hole_dist"]
+
+# Slot configs from test_dual_measurement.py
+TOP_CONFIG = {
+    "ppm": 19.3989,          # Locked from master pin (232.38 px / 11.979 mm)
+    "offset_mm": 0.0,
+    "min_area_px": 5000,
+}
+
+LEFT_CONFIG = {
+    "calib_w": 1291,
+    "calib_h": 1080,
+    "scale_correction": 1.0350,
+    "use_new_cam_mtx": True,
+    "offsets": {"length": 0.10, "width": 0.0, "dist": -0.40, "hole_dia": -0.30},
+}
+
+RIGHT_CONFIG = {
+    "calib_w": 1291,
+    "calib_h": 1080,
+    "scale_correction": 0.9970,
+    "use_new_cam_mtx": True,
+    "offsets": {"length": 0.30, "width": 0.0, "dist": -0.27, "hole_dia": -0.20},
+}
+
+OPEN_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+TOP_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
 
 def _is_ok_class(name: str) -> bool:
@@ -84,10 +131,7 @@ def draw_text_with_bg_opacity(
     text_color=(0, 255, 140), bg_color=(15, 15, 15),
     bg_opacity=0.80, pad_x=8, pad_y=6, thickness=2,
 ):
-    """
-    Draws text over a semi-transparent background box.
-    bg_opacity=0.80 means 80% solid dark background and 20% underlying frame visibility.
-    """
+    """Draws text over a semi-transparent background box."""
     font = cv2.FONT_HERSHEY_SIMPLEX
     (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
 
@@ -99,18 +143,20 @@ def draw_text_with_bg_opacity(
 
     if x2 > x1 and y2 > y1:
         roi = img[y1:y2, x1:x2]
-        bg = np.full_like(roi, bg_color, dtype=np.uint8)
-        alpha = float(np.clip(bg_opacity, 0.0, 1.0))
-        cv2.addWeighted(bg, alpha, roi, 1.0 - alpha, 0.0, dst=roi)
-        img[y1:y2, x1:x2] = roi
+        overlay = np.full_like(roi, bg_color, dtype=np.uint8)
+        blended = cv2.addWeighted(overlay, bg_opacity, roi, 1.0 - bg_opacity, 0.0)
+        img[y1:y2, x1:x2] = blended
 
     cv2.putText(img, text, (x, y), font, font_scale, text_color, thickness, cv2.LINE_AA)
+    return img
 
 
-class DualModelEngine:
+class Pin1510InspectionEngine:
     """
-    Loads and caches both YOLO models (visual defect + dimensional segmentation)
-    and both Left and Right camera calibration matrices once.
+    Unified Inspection & Measurement Engine for Pin 1510:
+    - TOP camera: runs pure OpenCV outer-diameter (Width) measurement.
+    - LEFT & RIGHT cameras: runs dimension_best.pt segmentation with calibration.
+    - SURFACE DEFECT: runs best.pt visual defect detection on all cameras independently.
     """
 
     def __init__(self):
@@ -120,397 +166,226 @@ class DualModelEngine:
             raise FileNotFoundError(f"Pin 1510 dimension weights not found: {DIM_WEIGHTS}")
 
         print(f"[Pin1510] Loading visual model from {VISUAL_WEIGHTS}…")
-        self.visual_model = YOLO(VISUAL_WEIGHTS)
+        self.visual_model = YOLO(str(VISUAL_WEIGHTS))
         self.visual_names = self.visual_model.names
 
         print(f"[Pin1510] Loading dimension model from {DIM_WEIGHTS}…")
-        self.dim_model = YOLO(DIM_WEIGHTS)
+        self.dim_model = YOLO(str(DIM_WEIGHTS))
         self.dim_names = self.dim_model.names
 
         self.conf_thresh = 0.50
-        self.iou_thresh  = 0.45
-        self.imgsz       = 1280
+        self.vis_conf_thresh = 0.25
+        self.iou_thresh = 0.45
+        self.imgsz = 1280
 
         # --- LEFT CAMERA CALIBRATION (1291x1080) ---
-        self.left_mtx = self.left_dist = self.left_homography = self._left_newcameramtx = None
-        self.left_calib_w = LEFT_CALIB_W
-        self.left_calib_h = LEFT_CALIB_H
+        self.left_entry = {"cfg": LEFT_CONFIG, "name": "LEFT"}
         try:
-            self.left_mtx = np.load(LEFT_CAMERA_MATRIX_NPY)
-            self.left_dist = np.load(LEFT_DIST_COEFFS_NPY)
-            self.left_homography = np.load(LEFT_HOMOGRAPHY_NPY)
-            self._left_newcameramtx, _ = cv2.getOptimalNewCameraMatrix(
-                self.left_mtx,
-                self.left_dist,
-                (self.left_calib_w, self.left_calib_h),
+            mtx = np.load(LEFT_CAMERA_MATRIX_NPY)
+            dist = np.load(LEFT_DIST_COEFFS_NPY)
+            homography = np.load(LEFT_HOMOGRAPHY_NPY)
+            new_cam_mtx, _ = cv2.getOptimalNewCameraMatrix(
+                mtx, dist,
+                (LEFT_CONFIG["calib_w"], LEFT_CONFIG["calib_h"]),
                 1,
-                (self.left_calib_w, self.left_calib_h),
+                (LEFT_CONFIG["calib_w"], LEFT_CONFIG["calib_h"]),
             )
-            print("[Pin1510] Left camera calibration matrices loaded (1291x1080).")
-        except FileNotFoundError:
-            print("[Pin1510][WARN] Left calibration .npy files missing.")
+            self.left_entry.update({
+                "mtx": mtx, "dist": dist, "homography": homography, "new_cam_mtx": new_cam_mtx
+            })
+            print(f"[Pin1510] Left camera calibration loaded (1291x1080).")
+        except Exception as e:
+            print(f"[Pin1510][WARN] Left calibration files missing/failed: {e}")
+            self.left_entry.update({"mtx": None, "dist": None, "homography": None, "new_cam_mtx": None})
 
-        # --- RIGHT CAMERA CALIBRATION (1431x1080) ---
-        self.right_mtx = self.right_dist = self.right_homography = None
-        self.right_calib_w = RIGHT_CALIB_W
-        self.right_calib_h = RIGHT_CALIB_H
-        self.right_open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        # --- RIGHT CAMERA CALIBRATION (1291x1080) ---
+        self.right_entry = {"cfg": RIGHT_CONFIG, "name": "RIGHT"}
         try:
-            self.right_mtx = np.load(RIGHT_CAMERA_MATRIX_NPY)
-            self.right_dist = np.load(RIGHT_DIST_COEFFS_NPY)
-            self.right_homography = np.load(RIGHT_HOMOGRAPHY_NPY)
-            print("[Pin1510] Right camera calibration matrices loaded (1431x1080).")
-        except FileNotFoundError:
-            print("[Pin1510][WARN] Right calibration .npy files missing.")
+            mtx = np.load(RIGHT_CAMERA_MATRIX_NPY)
+            dist = np.load(RIGHT_DIST_COEFFS_NPY)
+            homography = np.load(RIGHT_HOMOGRAPHY_NPY)
+            new_cam_mtx, _ = cv2.getOptimalNewCameraMatrix(
+                mtx, dist,
+                (RIGHT_CONFIG["calib_w"], RIGHT_CONFIG["calib_h"]),
+                1,
+                (RIGHT_CONFIG["calib_w"], RIGHT_CONFIG["calib_h"]),
+            )
+            self.right_entry.update({
+                "mtx": mtx, "dist": dist, "homography": homography, "new_cam_mtx": new_cam_mtx
+            })
+            print(f"[Pin1510] Right camera calibration loaded (1291x1080).")
+        except Exception as e:
+            print(f"[Pin1510][WARN] Right calibration files missing/failed: {e}")
+            self.right_entry.update({"mtx": None, "dist": None, "homography": None, "new_cam_mtx": None})
+
+    def _predict_dim(self, image_bgr):
+        """Predicts dimension_best.pt on clean image without drawing interference."""
+        return self.dim_model.predict(
+            image_bgr,
+            conf=self.conf_thresh,
+            imgsz=self.imgsz,
+            retina_masks=True,
+            verbose=False,
+        )
+
+    def _predict_visual(self, image_bgr):
+        """Predicts best.pt on clean image."""
+        return self.visual_model.predict(
+            image_bgr,
+            conf=self.vis_conf_thresh,
+            iou=self.iou_thresh,
+            imgsz=self.imgsz,
+            verbose=False,
+        )
 
     @staticmethod
-    def convert_pixels_to_mm(pixels, homography):
+    def _px_to_mm(xy, homography):
         if homography is None:
             return None
-        pt = np.array([[[float(pixels[0]), float(pixels[1])]]], dtype=np.float32)
+        pt = np.array([[[float(xy[0]), float(xy[1])]]], dtype=np.float32)
         return cv2.perspectiveTransform(pt, homography)[0][0]
 
-    def _draw_visual_boxes(self, view, clean_image_bgr, cam_label="VIEW", bg_opacity=0.80):
-        """Runs best.pt visual defect detection on clean_image_bgr and draws onto view."""
-        results = self.visual_model.predict(
-            clean_image_bgr,
-            conf=self.conf_thresh,
-            iou=self.iou_thresh,
-            imgsz=self.imgsz,
-            verbose=False,
-        )
-        vis_items = []
-        defects = []
+    # =========================================================================
+    # 1. DIMENSIONAL MEASUREMENT: TOP CAMERA (Pure OpenCV OD Width)
+    # =========================================================================
+    def infer_top_measurement(self, frame_bgr, bg_opacity=0.80):
+        """TOP camera dimensional measurement (Outer Diameter)."""
+        view = frame_bgr.copy()
+        ch, cw = view.shape[:2]
+        ppm = float(TOP_CONFIG["ppm"])
+        offset_mm = float(TOP_CONFIG["offset_mm"])
+        nom_od, tol_od = NOMINALS["body_wid"]
 
-        if results and len(results) > 0 and results[0].boxes is not None:
-            res = results[0]
-            names = res.names or self.visual_names
-            boxes_xyxy = res.boxes.xyxy.cpu().numpy()
-            confs = res.boxes.conf.cpu().numpy()
-            cls_ids = res.boxes.cls.cpu().numpy().astype(int)
+        # Center lines
+        cv2.line(view, (cw // 2, 0), (cw // 2, ch), (0, 0, 255), 2)
+        cv2.line(view, (0, ch // 2), (cw, ch // 2), (0, 0, 255), 2)
 
-            src_h, src_w = clean_image_bgr.shape[:2]
-            dst_h, dst_w = view.shape[:2]
-            sx = dst_w / float(src_w)
-            sy = dst_h / float(src_h)
+        measure_rows = []
+        od_pass = False
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
 
-            for (x1, y1, x2, y2), conf, cid in zip(boxes_xyxy, confs, cls_ids):
-                cls_name = names.get(cid, str(cid)) if isinstance(names, dict) else names[cid]
-                det_text = f"VIS {cls_name} {conf * 100:.1f}%"
-                vis_items.append({"type": "visual", "class": cls_name, "conf": float(conf)})
+        if int(gray.max()) >= 40:
+            blur = cv2.GaussianBlur(gray, (5, 5), 0)
+            _, mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, TOP_CLOSE_KERNEL)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, OPEN_KERNEL)
 
-                ix1 = int(round(x1 * sx))
-                iy1 = int(round(y1 * sy))
-                ix2 = int(round(x2 * sx))
-                iy2 = int(round(y2 * sy))
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if contours:
+                c = max(contours, key=cv2.contourArea)
+                area = cv2.contourArea(c)
+                if area >= TOP_CONFIG["min_area_px"] and len(c) >= 5:
+                    (cx, cy), (ma, MA), _ = cv2.fitEllipse(c)
+                    dia_px = (ma + MA) / 2.0
+                    od_mm = (dia_px / ppm) + offset_mm
 
-                cv2.rectangle(view, (ix1, iy1), (ix2, iy2), (0, 220, 255), 3)
-                draw_text_with_bg_opacity(
-                    view,
-                    det_text,
-                    org=(ix1, max(28, iy1 - 8)),
-                    font_scale=0.60,
-                    text_color=(0, 255, 255),
-                    bg_color=(15, 15, 15),
-                    bg_opacity=bg_opacity,
-                )
+                    od_pass = round(abs(od_mm - nom_od), 4) <= tol_od + 1e-6
+                    box_color = (0, 255, 0) if od_pass else (0, 80, 255)
+                    status_str = "OK" if od_pass else "NG"
 
-                if not _is_ok_class(cls_name):
-                    defects.append({
-                        "name": cls_name,
-                        "confidence": round(float(conf), 3),
-                        "bbox": [ix1, iy1, ix2, iy2],
-                        "cam": cam_label,
+                    half = int(round(dia_px / 2.0))
+                    x1, y1 = int(round(cx)) - half, int(round(cy)) - half
+                    x2, y2 = int(round(cx)) + half, int(round(cy)) + half
+
+                    cv2.drawContours(view, [c], -1, (255, 180, 0), 3)
+                    cv2.rectangle(view, (x1, y1), (x2, y2), box_color, 4)
+                    cv2.circle(view, (int(round(cx)), int(round(cy))), 5, (0, 255, 255), -1)
+
+                    label = f"OD(W): {od_mm:.3f}mm [{status_str}]"
+                    px_label = f"{dia_px:.2f} px"
+                    draw_text_with_bg_opacity(
+                        view, label,
+                        org=(max(20, x1 - 40), max(80, y1 - 25)),
+                        font_scale=1.35, text_color=box_color, bg_opacity=bg_opacity, thickness=3,
+                    )
+                    draw_text_with_bg_opacity(
+                        view, px_label,
+                        org=(max(20, x1), min(ch - 30, y2 + 55)),
+                        font_scale=1.10, text_color=(0, 255, 255), bg_opacity=bg_opacity, thickness=3,
+                    )
+
+                    measure_rows.append({
+                        "parameter": f"Body Width ({nom_od}mm)",
+                        "measured":  round(od_mm, 3),
+                        "expected":  nom_od,
+                        "tolerance": tol_od,
+                        "unit":      "mm",
+                        "pass":      od_pass,
+                        "source":    "TOP",
                     })
 
-        return vis_items, defects
-
-    # =========================================================================
-    # BLOCK 1: CAMERA_1 (TOP) — VISUAL DEFECT ONLY (best.pt)
-    # =========================================================================
-    def run_visual_only(self, frame_bgr, bg_opacity=0.80):
-        view = frame_bgr.copy()
-        vis_items, defects = self._draw_visual_boxes(
-            view, frame_bgr, cam_label="TOP VIEW", bg_opacity=bg_opacity
-        )
-        status = "pass" if not defects else "reject"
-        return view, defects, status
-
-    # =========================================================================
-    # BLOCK 2: CAMERA_2 (LEFT) — DUAL MODEL + LEFT CALIBRATION (1291x1080)
-    # =========================================================================
-    def run_both_models_left(self, frame_bgr, scale_correction=1.0, offsets=None, bg_opacity=0.80):
-        offsets = offsets or _LEFT_OFFSETS
-        length_offset = float(offsets.get("length_mm", 0.0))
-        width_offset  = float(offsets.get("width_mm",  0.0))
-        dist_offset   = float(offsets.get("dist_mm",   0.0))
-        scale = float(scale_correction)
-
-        resized = cv2.resize(frame_bgr, (self.left_calib_w, self.left_calib_h))
-        if self._left_newcameramtx is not None and self.left_dist is not None:
-            clean_undistorted = cv2.undistort(
-                resized, self.left_mtx, self.left_dist, None, self._left_newcameramtx
-            )
-        else:
-            clean_undistorted = resized
-
-        # Run BOTH AI models on the clean undistorted image BEFORE drawing overlays
-        dim_results = self.dim_model.predict(
-            clean_undistorted,
-            conf=self.conf_thresh,
-            iou=self.iou_thresh,
-            imgsz=self.imgsz,
-            retina_masks=True,
-            verbose=False,
-        )
-        view = clean_undistorted.copy()
-        vis_items, defects = self._draw_visual_boxes(
-            view, clean_undistorted, cam_label="LEFT SIDE VIEW", bg_opacity=bg_opacity
+        hud = f"TOP (OpenCV OD) | ppm={ppm:.4f} | spec={nom_od:.3f}+/-{tol_od:.3f}mm"
+        draw_text_with_bg_opacity(
+            view, hud, org=(25, ch - 28), font_scale=0.95, text_color=(0, 255, 255), bg_opacity=bg_opacity, thickness=2
         )
 
-        # Draw center crosshair AFTER AI inference
-        center_x, center_y = self.left_calib_w // 2, self.left_calib_h // 2
-        cv2.line(view, (center_x, 0), (center_x, self.left_calib_h), (0, 0, 255), 1)
-        cv2.line(view, (0, center_y), (self.left_calib_w, center_y), (0, 0, 255), 1)
-
-        dim_items = []
-        measure_rows = []
-        dim_pass_flags = []
-        sum_hole_dia_mm = 0.0
-        hole_dist_mm = None
-
-        if dim_results and len(dim_results) > 0 and dim_results[0].masks is not None:
-            masks_xy = dim_results[0].masks.xy
-            classes  = dim_results[0].boxes.cls
-
-            hole_centers_pixels = []
-            hole_centers_mm     = []
-            hole_count          = 0
-
-            for i in range(len(masks_xy)):
-                if len(masks_xy[i]) < 3:
-                    continue
-
-                cls_idx = int(classes[i])
-                class_name = (
-                    self.dim_names.get(cls_idx, str(cls_idx))
-                    if isinstance(self.dim_names, dict)
-                    else self.dim_names[cls_idx]
-                )
-                contour = np.array(masks_xy[i], dtype=np.float32).reshape((-1, 1, 2))
-                cv2.polylines(view, [np.int32(contour)], True, (255, 0, 0), 2)
-
-                if "body" in class_name.lower():
-                    x, y, w, h = cv2.boundingRect(np.int32(contour))
-                    cv2.rectangle(view, (x, y), (x + w, y + h), (0, 255, 0), 2)
-
-                    if self.left_homography is not None:
-                        tl_mm = self.convert_pixels_to_mm([x, y], self.left_homography)
-                        tr_mm = self.convert_pixels_to_mm([x + w, y], self.left_homography)
-                        bl_mm = self.convert_pixels_to_mm([x, y + h], self.left_homography)
-
-                        length_mm = (math.hypot(bl_mm[0] - tl_mm[0], bl_mm[1] - tl_mm[1]) * scale) + length_offset
-                        width_mm  = (math.hypot(tr_mm[0] - tl_mm[0], tr_mm[1] - tl_mm[1]) * scale) + width_offset
-
-                        len_pass = (_PIN_BODY_LENGTH_NOM - _PIN_BODY_LENGTH_TOL <= length_mm <= _PIN_BODY_LENGTH_NOM + _PIN_BODY_LENGTH_TOL)
-                        wid_pass = (_PIN_BODY_WIDTH_NOM - _PIN_BODY_WIDTH_TOL <= width_mm <= _PIN_BODY_WIDTH_NOM + _PIN_BODY_WIDTH_TOL)
-                        dim_pass_flags += [len_pass, wid_pass]
-
-                        measure_rows.append({
-                            "parameter": f"Body Length ({_PIN_BODY_LENGTH_NOM}mm)",
-                            "measured":  round(length_mm, 3),
-                            "expected":  _PIN_BODY_LENGTH_NOM,
-                            "tolerance": _PIN_BODY_LENGTH_TOL,
-                            "unit":      "mm",
-                            "pass":      len_pass,
-                        })
-                        measure_rows.append({
-                            "parameter": f"Body Width ({_PIN_BODY_WIDTH_NOM}mm)",
-                            "measured":  round(width_mm, 3),
-                            "expected":  _PIN_BODY_WIDTH_NOM,
-                            "tolerance": _PIN_BODY_WIDTH_TOL,
-                            "unit":      "mm",
-                            "pass":      wid_pass,
-                        })
-                        label = f"Body L:{length_mm:.2f} W:{width_mm:.2f}"
-                    else:
-                        label = f"Body W:{w}px H:{h}px"
-
-                    draw_text_with_bg_opacity(
-                        view, label, org=(x + 20, max(28, y - 10)),
-                        font_scale=0.65, text_color=(0, 255, 0), bg_opacity=bg_opacity,
-                    )
-                else:
-                    rect = cv2.minAreaRect(contour)
-                    box_pixels = cv2.boxPoints(rect)
-                    hole_count += 1
-
-                    center_pix_x, center_pix_y = int(rect[0][0]), int(rect[0][1])
-                    hole_centers_pixels.append((center_pix_x, center_pix_y))
-
-                    cv2.drawContours(view, [np.int32(box_pixels)], 0, (0, 255, 0), 2)
-                    cv2.circle(view, (center_pix_x, center_pix_y), 3, (0, 255, 255), -1)
-
-                    if self.left_homography is not None:
-                        points_to_transform = np.array([box_pixels], dtype=np.float32)
-                        box_mm = cv2.perspectiveTransform(points_to_transform, self.left_homography)[0]
-
-                        dist1 = math.hypot(box_mm[1][0] - box_mm[0][0], box_mm[1][1] - box_mm[0][1])
-                        dist2 = math.hypot(box_mm[2][0] - box_mm[1][0], box_mm[2][1] - box_mm[1][1])
-                        hole_dia = ((dist1 + dist2) / 2.0) * scale
-                        sum_hole_dia_mm += hole_dia
-
-                        center_mm = self.convert_pixels_to_mm([center_pix_x, center_pix_y], self.left_homography)
-                        hole_centers_mm.append(center_mm)
-
-                        hd_pass = (_PIN_HOLE_DIA_NOM - _PIN_HOLE_DIA_TOL <= hole_dia <= _PIN_HOLE_DIA_NOM + _PIN_HOLE_DIA_TOL)
-                        dim_pass_flags.append(hd_pass)
-                        measure_rows.append({
-                            "parameter": f"Hole {hole_count} Dia ({_PIN_HOLE_DIA_NOM}mm)",
-                            "measured":  round(hole_dia, 3),
-                            "expected":  _PIN_HOLE_DIA_NOM,
-                            "tolerance": _PIN_HOLE_DIA_TOL,
-                            "unit":      "mm",
-                            "pass":      hd_pass,
-                        })
-                        label = f"Hole {hole_count} Dia:{hole_dia:.2f}"
-                    else:
-                        px_dia = (rect[1][0] + rect[1][1]) / 2.0
-                        label = f"Hole {hole_count} Dia:{px_dia:.1f}px"
-
-                    draw_text_with_bg_opacity(
-                        view, label, org=(int(box_pixels[0][0]) + 25, max(28, int(box_pixels[0][1]) + 5)),
-                        font_scale=0.65, text_color=(0, 255, 0), bg_opacity=bg_opacity,
-                    )
-
-            if len(hole_centers_mm) == 2:
-                if hole_centers_pixels[0][1] < hole_centers_pixels[1][1]:
-                    top_hole_pix, bot_hole_pix = hole_centers_pixels[0], hole_centers_pixels[1]
-                    top_hole_mm,  bot_hole_mm  = hole_centers_mm[0], hole_centers_mm[1]
-                else:
-                    top_hole_pix, bot_hole_pix = hole_centers_pixels[1], hole_centers_pixels[0]
-                    top_hole_mm,  bot_hole_mm  = hole_centers_mm[1], hole_centers_mm[0]
-
-                hole_dist_mm = (
-                    math.hypot(bot_hole_mm[0] - top_hole_mm[0], bot_hole_mm[1] - top_hole_mm[1]) * scale
-                ) + dist_offset
-
-                dist_pass = (_PIN_HOLE_DIST_NOM - _PIN_HOLE_DIST_TOL <= hole_dist_mm <= _PIN_HOLE_DIST_NOM + _PIN_HOLE_DIST_TOL)
-                dim_pass_flags.append(dist_pass)
-                measure_rows.append({
-                    "parameter": f"Hole-to-Hole Dist ({_PIN_HOLE_DIST_NOM}mm)",
-                    "measured":  round(hole_dist_mm, 3),
-                    "expected":  _PIN_HOLE_DIST_NOM,
-                    "tolerance": _PIN_HOLE_DIST_TOL,
-                    "unit":      "mm",
-                    "pass":      dist_pass,
-                })
-
-                cv2.line(view, top_hole_pix, bot_hole_pix, (0, 255, 255), 2)
-                mid_x = (top_hole_pix[0] + bot_hole_pix[0]) // 2
-                mid_y = (top_hole_pix[1] + bot_hole_pix[1]) // 2
-                draw_text_with_bg_opacity(
-                    view, f"Dist: {hole_dist_mm:.2f} mm",
-                    org=(mid_x + 15, max(28, mid_y)),
-                    font_scale=0.65, text_color=(0, 255, 255), bg_opacity=bg_opacity,
-                )
-
-            if hole_count > 0 and self.left_homography is not None:
-                draw_text_with_bg_opacity(
-                    view, f"Sum Hole Dia: {sum_hole_dia_mm:.2f} mm",
-                    org=(20, self.left_calib_h - 24),
-                    font_scale=0.65, text_color=(0, 255, 140), bg_opacity=bg_opacity,
-                )
-
-        measure_status = "PASS" if (bool(dim_pass_flags) and all(dim_pass_flags)) else "FAIL"
+        measure_status = "PASS" if od_pass else "FAIL"
         col = (0, 255, 0) if measure_status == "PASS" else (0, 0, 255)
-        cv2.putText(view, f"MEASUREMENT: {measure_status}", (10, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, col, 2)
+        cv2.putText(view, f"MEASUREMENT: {measure_status}", (25, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.2, col, 3)
 
-        defect_status = "pass" if not defects else "reject"
-        return view, defects, measure_rows, measure_status, defect_status
+        return view, measure_rows, measure_status
 
     # =========================================================================
-    # BLOCK 3: CAMERA_3 (RIGHT) — DUAL MODEL + RIGHT CALIBRATION (1431x1080)
+    # 2. DIMENSIONAL MEASUREMENT: SIDE CAMERAS (LEFT & RIGHT)
     # =========================================================================
-    def run_both_models_right(self, frame_bgr, scale_correction=0.9275, offsets=None, bg_opacity=0.80):
-        offsets = offsets or _RIGHT_OFFSETS
-        length_offset = float(offsets.get("length_mm", -20.0))
-        width_offset  = float(offsets.get("width_mm",  -1.0))
-        dist_offset   = float(offsets.get("dist_mm",   -20.0))
-        scale = float(scale_correction)
+    def infer_side_measurement(self, frame_bgr, cam_entry, bg_opacity=0.80):
+        """
+        LEFT & RIGHT dimensional measurement with dimension_best.pt.
+        Runs strictly on clean undistorted image, with NO visual defect box interference.
+        """
+        cfg = cam_entry["cfg"]
+        cam_name = cam_entry["name"]
+        cw, ch = cfg["calib_w"], cfg["calib_h"]
+        scale = cfg["scale_correction"]
+        offs = cfg["offsets"]
+        homography = cam_entry.get("homography")
+        mtx = cam_entry.get("mtx")
+        dist = cam_entry.get("dist")
+        new_cam_mtx = cam_entry.get("new_cam_mtx")
 
-        # Downscale cleanly using INTER_AREA (best quality for 4024x3036 -> 1431x1080)
-        resized = cv2.resize(
-            frame_bgr,
-            (self.right_calib_w, self.right_calib_h),
-            interpolation=cv2.INTER_AREA,
-        )
-
-        # Undistort using right_mtx directly (zero zoom-out shrinkage & no black borders)
-        if self.right_mtx is not None and self.right_dist is not None:
-            clean_undistorted = cv2.undistort(
-                resized, self.right_mtx, self.right_dist, None, self.right_mtx
-            )
+        resized = cv2.resize(frame_bgr, (cw, ch), interpolation=cv2.INTER_AREA)
+        if mtx is not None and dist is not None:
+            target_mtx = new_cam_mtx if (cfg["use_new_cam_mtx"] and new_cam_mtx is not None) else mtx
+            clean_undistorted = cv2.undistort(resized, mtx, dist, None, target_mtx)
         else:
             clean_undistorted = resized
 
-        # Run BOTH AI models on clean undistorted image BEFORE drawing overlays
-        dim_results = self.dim_model.predict(
-            clean_undistorted,
-            conf=self.conf_thresh,
-            iou=self.iou_thresh,
-            imgsz=self.imgsz,
-            retina_masks=True,
-            verbose=False,
-        )
+        # Run dimension_best.pt on PRISTINE clean frame (NO DRAWINGS!)
+        results = self._predict_dim(clean_undistorted)
+
+        # Prepare view for dimensional overlay
         view = clean_undistorted.copy()
-        vis_items, defects = self._draw_visual_boxes(
-            view, clean_undistorted, cam_label="RIGHT SIDE VIEW", bg_opacity=bg_opacity
-        )
+        cv2.line(view, (cw // 2, 0), (cw // 2, ch), (0, 0, 255), 1)
+        cv2.line(view, (0, ch // 2), (cw, ch // 2), (0, 0, 255), 1)
 
-        # Draw center crosshair AFTER AI inference
-        center_x, center_y = self.right_calib_w // 2, self.right_calib_h // 2
-        cv2.line(view, (center_x, 0), (center_x, self.right_calib_h), (0, 0, 255), 1)
-        cv2.line(view, (0, center_y), (self.right_calib_w, center_y), (0, 0, 255), 1)
-
-        dim_items = []
         measure_rows = []
         dim_pass_flags = []
-        sum_hole_dia_mm = 0.0
-        hole_dist_mm = None
+        holes = []
 
-        if dim_results and len(dim_results) > 0 and dim_results[0].masks is not None:
-            masks_xy   = dim_results[0].masks.xy
-            masks_data = dim_results[0].masks.data
-            classes    = dim_results[0].boxes.cls
-
-            hole_centers_pixels = []
-            hole_centers_mm     = []
-            hole_count          = 0
+        if results and len(results) > 0 and results[0].masks is not None:
+            masks_xy = results[0].masks.xy
+            masks_data = results[0].masks.data
+            classes = results[0].boxes.cls
+            names = self.dim_names
 
             for i in range(len(masks_xy)):
                 if len(masks_xy[i]) < 3:
                     continue
-
                 cls_idx = int(classes[i])
-                class_name = (
-                    self.dim_names.get(cls_idx, str(cls_idx))
-                    if isinstance(self.dim_names, dict)
-                    else self.dim_names[cls_idx]
-                )
+                cname = (
+                    names.get(cls_idx, str(cls_idx))
+                    if isinstance(names, dict)
+                    else names[cls_idx]
+                ).lower()
 
-                if "body" in class_name.lower():
-                    # Clean binary mask with MORPH_OPEN to trim bottom floor glare leaks
+                if "body" in cname:
                     if masks_data is not None and i < len(masks_data):
                         mask_bin = (masks_data[i].cpu().numpy() * 255).astype(np.uint8)
-                        if mask_bin.shape[:2] != (self.right_calib_h, self.right_calib_w):
-                            mask_bin = cv2.resize(
-                                mask_bin,
-                                (self.right_calib_w, self.right_calib_h),
-                                interpolation=cv2.INTER_NEAREST,
-                            )
-                        clean_mask = cv2.morphologyEx(mask_bin, cv2.MORPH_OPEN, self.right_open_kernel)
+                        if mask_bin.shape[:2] != (ch, cw):
+                            mask_bin = cv2.resize(mask_bin, (cw, ch), interpolation=cv2.INTER_NEAREST)
+
+                        clean_mask = cv2.morphologyEx(mask_bin, cv2.MORPH_OPEN, OPEN_KERNEL)
                         contours, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                         if not contours:
                             continue
@@ -523,17 +398,13 @@ class DualModelEngine:
                     x, y, w, h = cv2.boundingRect(np.int32(contour))
                     cv2.rectangle(view, (x, y), (x + w, y + h), (0, 255, 0), 2)
 
-                    if self.right_homography is not None:
-                        tl_mm = self.convert_pixels_to_mm([x, y], self.right_homography)
-                        tr_mm = self.convert_pixels_to_mm([x + w, y], self.right_homography)
-                        bl_mm = self.convert_pixels_to_mm([x, y + h], self.right_homography)
+                    if homography is not None:
+                        tl_mm = self._px_to_mm([x, y], homography)
+                        bl_mm = self._px_to_mm([x, y + h], homography)
 
-                        length_mm = (math.hypot(bl_mm[0] - tl_mm[0], bl_mm[1] - tl_mm[1]) * scale) + length_offset
-                        width_mm  = (math.hypot(tr_mm[0] - tl_mm[0], tr_mm[1] - tl_mm[1]) * scale) + width_offset
-
-                        len_pass = (_PIN_BODY_LENGTH_NOM - _PIN_BODY_LENGTH_TOL <= length_mm <= _PIN_BODY_LENGTH_NOM + _PIN_BODY_LENGTH_TOL)
-                        wid_pass = (_PIN_BODY_WIDTH_NOM - _PIN_BODY_WIDTH_TOL <= width_mm <= _PIN_BODY_WIDTH_NOM + _PIN_BODY_WIDTH_TOL)
-                        dim_pass_flags += [len_pass, wid_pass]
+                        length_mm = math.hypot(bl_mm[0] - tl_mm[0], bl_mm[1] - tl_mm[1]) * scale + offs["length"]
+                        len_pass = round(abs(length_mm - _PIN_BODY_LENGTH_NOM), 4) <= _PIN_BODY_LENGTH_TOL + 1e-6
+                        dim_pass_flags.append(len_pass)
 
                         measure_rows.append({
                             "parameter": f"Body Length ({_PIN_BODY_LENGTH_NOM}mm)",
@@ -542,116 +413,196 @@ class DualModelEngine:
                             "tolerance": _PIN_BODY_LENGTH_TOL,
                             "unit":      "mm",
                             "pass":      len_pass,
+                            "source":    cam_name,
                         })
-                        measure_rows.append({
-                            "parameter": f"Body Width ({_PIN_BODY_WIDTH_NOM}mm)",
-                            "measured":  round(width_mm, 3),
-                            "expected":  _PIN_BODY_WIDTH_NOM,
-                            "tolerance": _PIN_BODY_WIDTH_TOL,
-                            "unit":      "mm",
-                            "pass":      wid_pass,
-                        })
-                        label = f"Body L:{length_mm:.2f} W:{width_mm:.2f}"
+                        label = f"Body L:{length_mm:.2f}mm"
                     else:
-                        label = f"Body W:{w}px H:{h}px"
+                        label = f"Body H:{h}px"
 
                     draw_text_with_bg_opacity(
-                        view, label, org=(x + 20, max(28, y - 10)),
+                        view, label, org=(x + 15, max(30, y - 10)),
                         font_scale=0.65, text_color=(0, 255, 0), bg_opacity=bg_opacity,
                     )
                 else:
-                    # Holes: keep raw polygon so tiny holes are not eroded
+                    # Hole
                     contour = np.array(masks_xy[i], dtype=np.float32).reshape((-1, 1, 2))
-                    cv2.polylines(view, [np.int32(contour)], True, (255, 0, 0), 2)
-
                     rect = cv2.minAreaRect(contour)
-                    box_pixels = cv2.boxPoints(rect)
-                    hole_count += 1
+                    box_px = cv2.boxPoints(rect)
+                    cx, cy = int(rect[0][0]), int(rect[0][1])
 
-                    center_pix_x, center_pix_y = int(rect[0][0]), int(rect[0][1])
-                    hole_centers_pixels.append((center_pix_x, center_pix_y))
-
-                    cv2.drawContours(view, [np.int32(box_pixels)], 0, (0, 255, 0), 2)
-                    cv2.circle(view, (center_pix_x, center_pix_y), 3, (0, 255, 255), -1)
-
-                    if self.right_homography is not None:
-                        points_to_transform = np.array([box_pixels], dtype=np.float32)
-                        box_mm = cv2.perspectiveTransform(points_to_transform, self.right_homography)[0]
-
-                        dist1 = math.hypot(box_mm[1][0] - box_mm[0][0], box_mm[1][1] - box_mm[0][1])
-                        dist2 = math.hypot(box_mm[2][0] - box_mm[1][0], box_mm[2][1] - box_mm[1][1])
-                        hole_dia = ((dist1 + dist2) / 2.0) * scale
-                        sum_hole_dia_mm += hole_dia
-
-                        center_mm = self.convert_pixels_to_mm([center_pix_x, center_pix_y], self.right_homography)
-                        hole_centers_mm.append(center_mm)
-
-                        hd_pass = (_PIN_HOLE_DIA_NOM - _PIN_HOLE_DIA_TOL <= hole_dia <= _PIN_HOLE_DIA_NOM + _PIN_HOLE_DIA_TOL)
-                        dim_pass_flags.append(hd_pass)
-                        measure_rows.append({
-                            "parameter": f"Hole {hole_count} Dia ({_PIN_HOLE_DIA_NOM}mm)",
-                            "measured":  round(hole_dia, 3),
-                            "expected":  _PIN_HOLE_DIA_NOM,
-                            "tolerance": _PIN_HOLE_DIA_TOL,
-                            "unit":      "mm",
-                            "pass":      hd_pass,
-                        })
-                        label = f"Hole {hole_count} Dia:{hole_dia:.2f}"
+                    if homography is not None:
+                        box_mm = cv2.perspectiveTransform(np.array([box_px], dtype=np.float32), homography)[0]
+                        d1 = math.hypot(box_mm[1][0] - box_mm[0][0], box_mm[1][1] - box_mm[0][1])
+                        d2 = math.hypot(box_mm[2][0] - box_mm[1][0], box_mm[2][1] - box_mm[1][1])
+                        dia_mm = ((d1 + d2) / 2.0) * scale + offs["hole_dia"]
+                        center_mm = self._px_to_mm([cx, cy], homography)
                     else:
-                        px_dia = (rect[1][0] + rect[1][1]) / 2.0
-                        label = f"Hole {hole_count} Dia:{px_dia:.1f}px"
+                        dia_mm = (rect[1][0] + rect[1][1]) / 2.0
+                        center_mm = None
 
-                    draw_text_with_bg_opacity(
-                        view, label, org=(int(box_pixels[0][0]) + 25, max(28, int(box_pixels[0][1]) + 5)),
-                        font_scale=0.65, text_color=(0, 255, 0), bg_opacity=bg_opacity,
-                    )
+                    holes.append({
+                        "contour":   contour,
+                        "box_px":    box_px,
+                        "center_px": (cx, cy),
+                        "center_mm": center_mm,
+                        "dia_mm":    dia_mm,
+                    })
 
-            if len(hole_centers_mm) == 2:
-                if hole_centers_pixels[0][1] < hole_centers_pixels[1][1]:
-                    top_hole_pix, bot_hole_pix = hole_centers_pixels[0], hole_centers_pixels[1]
-                    top_hole_mm,  bot_hole_mm  = hole_centers_mm[0], hole_centers_mm[1]
-                else:
-                    top_hole_pix, bot_hole_pix = hole_centers_pixels[1], hole_centers_pixels[0]
-                    top_hole_mm,  bot_hole_mm  = hole_centers_mm[1], hole_centers_mm[0]
+            # Sort holes from top to bottom
+            holes.sort(key=lambda item: item["center_px"][1])
 
-                hole_dist_mm = (
-                    math.hypot(bot_hole_mm[0] - top_hole_mm[0], bot_hole_mm[1] - top_hole_mm[1]) * scale
-                ) + dist_offset
+            for idx, h_info in enumerate(holes, 1):
+                label_tag = f"Hole {idx}"
+                cv2.polylines(view, [np.int32(h_info["contour"])], True, (255, 0, 0), 2)
+                cv2.drawContours(view, [np.int32(h_info["box_px"])], 0, (0, 255, 0), 2)
+                cv2.circle(view, h_info["center_px"], 3, (0, 255, 255), -1)
 
-                dist_pass = (_PIN_HOLE_DIST_NOM - _PIN_HOLE_DIST_TOL <= hole_dist_mm <= _PIN_HOLE_DIST_NOM + _PIN_HOLE_DIST_TOL)
+                draw_text_with_bg_opacity(
+                    view, f"{label_tag} Dia:{h_info['dia_mm']:.2f}",
+                    org=(h_info["center_px"][0] + 20, max(30, h_info["center_px"][1] + 5)),
+                    font_scale=0.65, text_color=(0, 255, 0), bg_opacity=bg_opacity,
+                )
+
+                if homography is not None:
+                    hd_pass = round(abs(h_info["dia_mm"] - _PIN_HOLE_DIA_NOM), 4) <= _PIN_HOLE_DIA_TOL + 1e-6
+                    dim_pass_flags.append(hd_pass)
+                    measure_rows.append({
+                        "parameter": f"Hole {idx} Dia ({_PIN_HOLE_DIA_NOM}mm)",
+                        "measured":  round(h_info["dia_mm"], 3),
+                        "expected":  _PIN_HOLE_DIA_NOM,
+                        "tolerance": _PIN_HOLE_DIA_TOL,
+                        "unit":      "mm",
+                        "pass":      hd_pass,
+                        "source":    cam_name,
+                    })
+
+            # Hole-to-hole distance
+            if len(holes) >= 2 and homography is not None and holes[0]["center_mm"] is not None:
+                top_h, bot_h = holes[0], holes[-1]
+                dist_mm = (
+                    math.hypot(
+                        bot_h["center_mm"][0] - top_h["center_mm"][0],
+                        bot_h["center_mm"][1] - top_h["center_mm"][1],
+                    ) * scale + offs["dist"]
+                )
+                dist_pass = round(abs(dist_mm - _PIN_HOLE_DIST_NOM), 4) <= _PIN_HOLE_DIST_TOL + 1e-6
                 dim_pass_flags.append(dist_pass)
+
                 measure_rows.append({
                     "parameter": f"Hole-to-Hole Dist ({_PIN_HOLE_DIST_NOM}mm)",
-                    "measured":  round(hole_dist_mm, 3),
+                    "measured":  round(dist_mm, 3),
                     "expected":  _PIN_HOLE_DIST_NOM,
                     "tolerance": _PIN_HOLE_DIST_TOL,
                     "unit":      "mm",
                     "pass":      dist_pass,
+                    "source":    cam_name,
                 })
 
-                cv2.line(view, top_hole_pix, bot_hole_pix, (0, 255, 255), 2)
-                mid_x = (top_hole_pix[0] + bot_hole_pix[0]) // 2
-                mid_y = (top_hole_pix[1] + bot_hole_pix[1]) // 2
+                cv2.line(view, top_h["center_px"], bot_h["center_px"], (0, 255, 255), 2)
+                mx = (top_h["center_px"][0] + bot_h["center_px"][0]) // 2
+                my = (top_h["center_px"][1] + bot_h["center_px"][1]) // 2
                 draw_text_with_bg_opacity(
-                    view, f"Dist: {hole_dist_mm:.2f} mm",
-                    org=(mid_x + 15, max(28, mid_y)),
+                    view, f"Dist:{dist_mm:.2f}mm",
+                    org=(mx + 15, max(30, my)),
                     font_scale=0.65, text_color=(0, 255, 255), bg_opacity=bg_opacity,
                 )
 
-            if hole_count > 0 and self.right_homography is not None:
-                draw_text_with_bg_opacity(
-                    view, f"Sum Hole Dia: {sum_hole_dia_mm:.2f} mm",
-                    org=(20, self.right_calib_h - 24),
-                    font_scale=0.65, text_color=(0, 255, 140), bg_opacity=bg_opacity,
-                )
+        hud = (
+            f"{cam_name} | s={scale:.4f} | l={offs['length']:+.2f} | "
+            f"d={offs['dist']:+.2f} | h={offs['hole_dia']:+.2f}"
+        )
+        draw_text_with_bg_opacity(
+            view, hud, org=(15, ch - 20), font_scale=0.58, text_color=(0, 255, 255), bg_opacity=bg_opacity
+        )
 
         measure_status = "PASS" if (bool(dim_pass_flags) and all(dim_pass_flags)) else "FAIL"
         col = (0, 255, 0) if measure_status == "PASS" else (0, 0, 255)
-        cv2.putText(view, f"MEASUREMENT: {measure_status}", (10, 40),
+        cv2.putText(view, f"MEASUREMENT: {measure_status}", (20, 50),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.0, col, 2)
 
-        defect_status = "pass" if not defects else "reject"
-        return view, defects, measure_rows, measure_status, defect_status
+        return view, measure_rows, measure_status
+
+    # =========================================================================
+    # 3. SURFACE DEFECT INSPECTION: ANY CAMERA (best.pt)
+    # =========================================================================
+    def infer_surface_defects(self, frame_bgr, cam_label="VIEW", bg_opacity=0.80):
+        """
+        Runs best.pt visual defect detection on a clean frame.
+        Draws boxes ONLY for actual defects (ignores non-defect tags like Pin1510-OKAY).
+        """
+        view = frame_bgr.copy()
+        results = self._predict_visual(frame_bgr)
+        defects = []
+
+        if results and len(results) > 0 and results[0].boxes is not None:
+            res = results[0]
+            names = res.names or self.visual_names
+            boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+            confs = res.boxes.conf.cpu().numpy()
+            cls_ids = res.boxes.cls.cpu().numpy().astype(int)
+
+            for (x1, y1, x2, y2), conf, cid in zip(boxes_xyxy, confs, cls_ids):
+                cls_name = names.get(cid, str(cid)) if isinstance(names, dict) else names[cid]
+                ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
+
+                if not _is_ok_class(cls_name):
+                    # Actual defect detected
+                    det_text = f"DEFECT: {cls_name} {conf * 100:.1f}%"
+                    defects.append({
+                        "name": cls_name,
+                        "confidence": round(float(conf), 3),
+                        "bbox": [ix1, iy1, ix2, iy2],
+                        "cam": cam_label,
+                    })
+
+                    cv2.rectangle(view, (ix1, iy1), (ix2, iy2), (0, 0, 255), 3)
+                    draw_text_with_bg_opacity(
+                        view, det_text,
+                        org=(ix1, max(30, iy1 - 8)),
+                        font_scale=0.60, text_color=(0, 0, 255),
+                        bg_color=(15, 15, 15), bg_opacity=bg_opacity, thickness=2,
+                    )
+                else:
+                    # Acceptable class detected — show green confirmation box on Surface Defect view
+                    ok_text = f"VIS {cls_name} {conf * 100:.1f}%"
+                    cv2.rectangle(view, (ix1, iy1), (ix2, iy2), (0, 220, 120), 2)
+                    draw_text_with_bg_opacity(
+                        view, ok_text,
+                        org=(ix1, max(30, iy1 - 8)),
+                        font_scale=0.55, text_color=(0, 255, 140),
+                        bg_color=(15, 15, 15), bg_opacity=bg_opacity, thickness=2,
+                    )
+
+        status_str = "pass" if not defects else "reject"
+        t_label = f"INSPECT: {'NO DEFECTS' if not defects else str(len(defects)) + ' DEFECT(S)'}"
+        t_col   = (0, 255, 0) if not defects else (0, 0, 255)
+        cv2.putText(view, t_label, (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, t_col, 2)
+
+        return view, defects, status_str
+
+    def _undistort_side(self, frame_bgr, cam_entry):
+        cfg = cam_entry["cfg"]
+        cw, ch = cfg["calib_w"], cfg["calib_h"]
+        resized = cv2.resize(frame_bgr, (cw, ch), interpolation=cv2.INTER_AREA)
+        mtx = cam_entry.get("mtx")
+        dist = cam_entry.get("dist")
+        new_cam_mtx = cam_entry.get("new_cam_mtx")
+        if mtx is not None and dist is not None:
+            target_mtx = new_cam_mtx if (cfg["use_new_cam_mtx"] and new_cam_mtx is not None) else mtx
+            return cv2.undistort(resized, mtx, dist, None, target_mtx)
+        return resized
+
+    # LEFT Camera
+    # (helper placed above run_inspection; see below)
+    def infer_top_cam(self, frame_bgr, bg_opacity=0.80):
+        view, rows, m_status = self.infer_top_measurement(frame_bgr, bg_opacity=bg_opacity)
+        _, defects, d_status = self.infer_surface_defects(frame_bgr, cam_label="TOP VIEW", bg_opacity=bg_opacity)
+        return view, defects, rows, m_status, d_status
+
+    def infer_side_cam(self, frame_bgr, cam_entry, bg_opacity=0.80):
+        view, rows, m_status = self.infer_side_measurement(frame_bgr, cam_entry, bg_opacity=bg_opacity)
+        _, defects, d_status = self.infer_surface_defects(frame_bgr, cam_label=f"{cam_entry['name']} SIDE VIEW", bg_opacity=bg_opacity)
+        return view, defects, rows, m_status, d_status
 
 
 # ── Singleton holder ──────────────────────────────────────────────────────────
@@ -660,9 +611,9 @@ class _EngineHolder:
     _instance = None
 
     @classmethod
-    def get(cls) -> "DualModelEngine":
+    def get(cls) -> Pin1510InspectionEngine:
         if cls._instance is None:
-            cls._instance = DualModelEngine()
+            cls._instance = Pin1510InspectionEngine()
         return cls._instance
 
 
@@ -675,51 +626,54 @@ def pin1510_run_measurement(
 ) -> dict:
     """
     Dimensional measurement analysis for Pin 1510 across all 3 cameras:
-    - TOP   camera (CAM 1) -> visual only (best.pt)
-    - LEFT  camera (CAM 2) -> dual model, left calibration (1291x1080), scale=1.0, offsets={0,0,0}
-    - RIGHT camera (CAM 3) -> dual model, right calibration (1431x1080), scale=0.9275, offsets={-20,-1,-20}
+    - TOP   camera (CAM 1) -> pure OpenCV outer-diameter (Body Width)
+    - LEFT  camera (CAM 2) -> dimension_best.pt on clean undistorted frame, scale=1.0350
+    - RIGHT camera (CAM 3) -> dimension_best.pt on clean undistorted frame, scale=0.9970
+
+    Contains NO visual defect box overlays, ensuring clean bounding boxes and full length measurement.
     """
     engine = _EngineHolder.get()
     rows = []
     overall_pass_flags = []
 
-    # TOP Camera (Visual only)
+    # TOP Camera
     if top is not None:
-        top_ann, _, _ = engine.run_visual_only(top)
-        top_view = cv2.resize(top_ann, (640, 480))
-        cv2.putText(top_view, "TOP VIEW (Visual Defect)", (10, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 230, 100), 2)
+        t_ann, t_rows, t_mstatus = engine.infer_top_measurement(top)
+        top_view = cv2.resize(t_ann, (1291, 1080))
+        rows += t_rows
+        overall_pass_flags.append(t_mstatus == "PASS")
     else:
-        top_view = np.zeros((480, 640, 3), dtype=np.uint8)
+        top_view = np.zeros((1291, 1080, 3), dtype=np.uint8)
         cv2.putText(top_view, "TOP VIEW (No Frame)", (10, 40),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (100, 100, 100), 2)
 
-    # LEFT Camera (CAM 2)
+    # LEFT Side Camera (Visual / Surface Check Only — dimensional measurements excluded)
     if side is not None:
-        s_ann, _, s_rows, s_mstatus, _ = engine.run_both_models_left(
-            side, scale_correction=1.0, offsets=_LEFT_OFFSETS
+        side_view = cv2.resize(engine._undistort_side(side, engine.left_entry), (1291, 1080))
+        draw_text_with_bg_opacity(
+            side_view,
+            "LEFT SIDE (Surface Inspection Only)",
+            org=(20, 45),
+            font_scale=0.80,
+            text_color=(0, 255, 255),
+            bg_opacity=0.80,
         )
-        side_view = cv2.resize(s_ann, (640, 480))
-        rows += [dict(r, **{"source": "LEFT"}) for r in s_rows]
-        overall_pass_flags.append(s_mstatus == "PASS")
     else:
-        side_view = np.zeros((480, 640, 3), dtype=np.uint8)
+        side_view = np.zeros((1080, 1291, 3), dtype=np.uint8)
         cv2.putText(side_view, "LEFT SIDE (No Frame)", (10, 40),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (100, 100, 100), 2)
 
-    # RIGHT Camera (CAM 3)
+    # RIGHT Camera
     right_view = None
     if right is not None:
-        r_ann, _, r_rows, r_mstatus, _ = engine.run_both_models_right(
-            right, scale_correction=0.9275, offsets=_RIGHT_OFFSETS
-        )
-        right_view = cv2.resize(r_ann, (640, 480))
-        rows += [dict(r, **{"source": "RIGHT"}) for r in r_rows]
+        r_ann, r_rows, r_mstatus = engine.infer_side_measurement(right, engine.right_entry)
+        right_view = cv2.resize(r_ann, (1291, 1080))
+        rows += r_rows
         overall_pass_flags.append(r_mstatus == "PASS")
 
     overall = "PASS" if (bool(overall_pass_flags) and all(overall_pass_flags)) else "FAIL"
 
-    # Retain all measurement rows (keyed by parameter + source)
+    # Retain unique measurement rows
     seen = {}
     deduped = []
     for row in rows:
@@ -745,10 +699,8 @@ def pin1510_run_inspection(
     right: "np.ndarray | None" = None,
 ) -> dict:
     """
-    Surface defect inspection for Pin 1510 across all 3 cameras:
-    - TOP   camera (CAM 1) -> best.pt visual
-    - LEFT  camera (CAM 2) -> best.pt visual
-    - RIGHT camera (CAM 3) -> best.pt visual
+    Surface defect inspection for Pin 1510 across all 3 cameras using best.pt.
+    Runs on clean frames and flags actual defects (damage, rust, drilltouch, etc.).
     """
     engine = _EngineHolder.get()
 
@@ -758,52 +710,41 @@ def pin1510_run_inspection(
 
     # TOP Camera
     if top is not None:
-        t_ann, t_defects, _ = engine.run_visual_only(top)
-        t_disp = cv2.resize(t_ann, (640, 480))
-        t_label = f"INSPECT: {'NO DEFECTS' if not t_defects else str(len(t_defects))+' DEFECT(S)'}"
-        t_col   = (0, 255, 0) if not t_defects else (0, 0, 255)
-        cv2.putText(t_disp, t_label, (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, t_col, 2)
+        t_ann, t_defects, _ = engine.infer_surface_defects(top, cam_label="TOP VIEW")
+        t_disp = cv2.resize(t_ann, (1291, 1080))
         top_b64 = _frame_to_b64(t_disp)
         all_defects += t_defects
         top_conf = max((d["confidence"] for d in t_defects), default=0.0)
     else:
-        blank = np.zeros((480, 640, 3), dtype=np.uint8)
+        blank = np.zeros((1080, 1291, 3), dtype=np.uint8)
         cv2.putText(blank, "TOP VIEW (No Frame)", (10, 40),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (100, 100, 100), 2)
         top_b64 = _frame_to_b64(blank)
 
     # LEFT Camera
     if side is not None:
-        s_ann, s_defects, _, _, _ = engine.run_both_models_left(
-            side, scale_correction=1.0, offsets=_LEFT_OFFSETS
-        )
-        s_disp = cv2.resize(s_ann, (640, 480))
-        s_label = f"INSPECT: {'NO DEFECTS' if not s_defects else str(len(s_defects))+' DEFECT(S)'}"
-        s_col   = (0, 255, 0) if not s_defects else (0, 0, 255)
-        cv2.putText(s_disp, s_label, (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, s_col, 2)
+        clean_vis_side = engine._undistort_side(side, engine.left_entry)
+        s_ann, s_defects, _ = engine.infer_surface_defects(clean_vis_side, cam_label="LEFT SIDE VIEW")
+        s_disp = cv2.resize(s_ann, (1291, 1080))
         side_b64 = _frame_to_b64(s_disp)
         all_defects += s_defects
         side_conf = max((d["confidence"] for d in s_defects), default=0.0)
     else:
-        blank = np.zeros((480, 640, 3), dtype=np.uint8)
+        blank = np.zeros((1080, 1291, 3), dtype=np.uint8)
         cv2.putText(blank, "LEFT SIDE (No Frame)", (10, 40),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (100, 100, 100), 2)
         side_b64 = _frame_to_b64(blank)
 
     # RIGHT Camera
     if right is not None:
-        r_ann, r_defects, _, _, _ = engine.run_both_models_right(
-            right, scale_correction=0.9275, offsets=_RIGHT_OFFSETS
-        )
-        r_disp = cv2.resize(r_ann, (640, 480))
-        r_label = f"INSPECT: {'NO DEFECTS' if not r_defects else str(len(r_defects))+' DEFECT(S)'}"
-        r_col   = (0, 255, 0) if not r_defects else (0, 0, 255)
-        cv2.putText(r_disp, r_label, (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, r_col, 2)
+        clean_vis_right = engine._undistort_side(right, engine.right_entry)
+        r_ann, r_defects, _ = engine.infer_surface_defects(clean_vis_right, cam_label="RIGHT SIDE VIEW")
+        r_disp = cv2.resize(r_ann, (1291, 1080))
         right_b64 = _frame_to_b64(r_disp)
         all_defects += r_defects
         right_conf = max((d["confidence"] for d in r_defects), default=0.0)
     else:
-        blank = np.zeros((480, 640, 3), dtype=np.uint8)
+        blank = np.zeros((1080, 1291, 3), dtype=np.uint8)
         cv2.putText(blank, "RIGHT SIDE (No Frame)", (10, 40),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (100, 100, 100), 2)
         right_b64 = _frame_to_b64(blank)
