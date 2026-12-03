@@ -78,21 +78,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-VALID_PARTS = {"capnut", "stud", "adapter", "adaptor", "pin"}
+VALID_PARTS = {"capnut", "stud", "adapter", "adaptor", "pin", "pin1490", "pin0994"}
 
 
 def _normalise(part: str) -> str:
     """
-    Normalise any part string (e.g. 'Pin', 'Pin (100631510)', '100631510',
-    'Capnut', 'Stud', 'Adapter', etc.) into one of the valid canonical keys:
-    'pin', 'capnut', 'stud', 'adapter'.
+    Normalise any part string (e.g. 'Pin', 'Pin (100631510)', 'Pin (100631490)',
+    'Pin (Grooved)', '4611000994', 'Capnut', 'Stud', 'Adapter', etc.) into one
+    of the valid canonical keys: 'pin', 'pin1490', 'pin0994', 'capnut', 'stud', 'adapter'.
     """
     if not part:
         return "pin"
     raw = part.lower().strip().strip('"').strip("'")
 
-    # Match common pin names / numbers (Pin 1510, Pin 1490, etc.)
-    if any(k in raw for k in ("pin", "1510", "1490", "100631510", "100631490")):
+    # Match Pin 0994 and Pin 1490 distinctly before generic Pin / Pin 1510
+    if any(k in raw for k in ("0994", "4611000994", "grooved")):
+        return "pin0994"
+    if any(k in raw for k in ("1490", "100631490")):
+        return "pin1490"
+    if any(k in raw for k in ("pin", "1510", "100631510")):
         return "pin"
     if any(k in raw for k in ("capnut", "100336950")):
         return "capnut"
@@ -103,7 +107,11 @@ def _normalise(part: str) -> str:
 
     # Clean non-alphanumeric
     cleaned = re.sub(r"[^a-z0-9]", "", raw)
-    if any(k in cleaned for k in ("pin", "1510", "1490", "100631510", "100631490")):
+    if any(k in cleaned for k in ("0994", "4611000994", "grooved")):
+        return "pin0994"
+    if any(k in cleaned for k in ("1490", "100631490")):
+        return "pin1490"
+    if any(k in cleaned for k in ("pin", "1510", "100631510")):
         return "pin"
     if "capnut" in cleaned:
         return "capnut"
@@ -539,7 +547,7 @@ async def run_test_batch(part: str, request: Optional[BatchInspectRequest] = Non
             if cached_res:
                 measure_res = cached_res["measure_res"]
                 inspect_res = cached_res["inspect_res"]
-            elif key == "pin":
+            elif key in ("pin", "pin1490", "pin0994"):
                 dual = await loop.run_in_executor(None, mgr.grab_dual_triplet)
                 dim_top, dim_side, dim_right = dual["dim"]
                 vis_top, vis_side, vis_right = dual["vis"]
@@ -560,7 +568,7 @@ async def run_test_batch(part: str, request: Optional[BatchInspectRequest] = Non
         # and keep Right-camera measurements on both Pass #1 and Pass #2.
         pair_measures = []
         for m in measure_res.get("measurements", []):
-            if key == "pin" and pair_num > 1 and m.get("source") == "TOP":
+            if key in ("pin", "pin1490", "pin0994") and pair_num > 1 and m.get("source") == "TOP":
                 continue
             m_copy = dict(m)
             m_copy["pair_index"] = pair_num

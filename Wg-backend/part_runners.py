@@ -18,8 +18,17 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-# ── Pin 1510 dedicated dual-model engine ─────────────────────────────────────
-from pin1510_engine import pin1510_run_measurement, pin1510_run_inspection
+# ── Pin 1510, Pin 1490 & Pin 0994 dedicated dual-model engines ───────────────
+from pin1510_engine import (
+    pin1510_run_measurement,
+    pin1510_run_inspection,
+    pin1490_run_measurement,
+    pin1490_run_inspection,
+)
+from pin0994_engine import (
+    pin0994_run_measurement,
+    pin0994_run_inspection,
+)
 
 # ── Absolute paths to model weights ──────────────────────────────────────────
 _BASE = os.path.dirname(os.path.abspath(__file__))
@@ -340,9 +349,13 @@ def run_measurement(part: str, top: Optional[np.ndarray], side: Optional[np.ndar
     """
     key = part.lower().replace("-", "").replace(" ", "")
 
-    # ── Pin 1510: dedicated dual-model engine (best.pt + Dimension_best.pt) ──
+    # ── Pin 1510 / Pin 1490 / Pin 0994: dedicated dual-model engines ────────
     if key == "pin":
         return pin1510_run_measurement(top=top, side=side, right=right)
+    if key == "pin1490":
+        return pin1490_run_measurement(top=top, side=side, right=right)
+    if key == "pin0994":
+        return pin0994_run_measurement(top=top, side=side, right=right)
 
     top_ann  = top.copy() if top is not None else np.zeros((480, 640, 3), dtype=np.uint8)
     side_ann = side.copy() if side is not None else np.zeros((480, 640, 3), dtype=np.uint8)
@@ -453,9 +466,13 @@ def run_inspection(part: str, top: Optional[np.ndarray], side: Optional[np.ndarr
     """
     key = part.lower().replace("-","").replace(" ","")
 
-    # ── Pin 1510: dedicated dual-model engine ─────────────────────────────────
+    # ── Pin 1510 / Pin 1490 / Pin 0994: dedicated dual-model engines ────────
     if key == "pin":
         return pin1510_run_inspection(top=top, side=side, right=right)
+    if key == "pin1490":
+        return pin1490_run_inspection(top=top, side=side, right=right)
+    if key == "pin0994":
+        return pin0994_run_inspection(top=top, side=side, right=right)
 
     model = _get_model(key)
 
